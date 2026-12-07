@@ -11,13 +11,13 @@ using HarmonyLib;
 using Mirage;
 using UnityEngine;
 
-[assembly: System.Reflection.AssemblyVersion("0.12.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.12.2.0")]
+[assembly: System.Reflection.AssemblyVersion("0.16.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.16.0.0")]
 [assembly: System.Reflection.AssemblyTitle("BlueDragon's Pack")]
 
 namespace NuclearArsenal
 {
-    [BepInPlugin(GUID, "BlueDragon's Pack", "0.12.2")]
+    [BepInPlugin(GUID, "BlueDragon's Pack", "0.16.0")]
     public class Plugin : BaseUnityPlugin
     {
         public const string GUID = "bluedragon.nuclearoption.pack";
@@ -56,7 +56,6 @@ namespace NuclearArsenal
         static GameObject holder;
         static readonly List<INetworkDefinition> added = new List<INetworkDefinition>();
         static readonly List<KeyValuePair<WeaponMount, WeaponMount>> offers = new List<KeyValuePair<WeaponMount, WeaponMount>>();
-        static readonly List<KeyValuePair<WeaponMount, float>> massOffers = new List<KeyValuePair<WeaponMount, float>>();
 
         static readonly FieldInfo fBlast = AccessTools.Field(typeof(Missile), "blastYield");
         static readonly FieldInfo fPierce = AccessTools.Field(typeof(Missile), "pierceDamage");
@@ -168,8 +167,10 @@ namespace NuclearArsenal
             Safe("Mole", () => BuildMoles(enc));
             Safe("Centinel", () => BuildCentinel(enc));
             Safe("Dandelion", () => BuildDandelion(enc));
+            Safe("AVAACM", () => BuildAvaacm(enc));
+            Safe("Saeta", () => BuildSaeta(enc));
 
-            Register(enc);
+            Register(enc); registered = true;
             Log.LogInfo($"Arsenal listo: {added.Count} definiciones nuevas.");
         }
 
@@ -178,7 +179,7 @@ namespace NuclearArsenal
         internal static bool AutoSystems => (autoSys ??= I.Config.Bind("General", "HostAutomaticSystems", true,
             "Host only: allow the automatic systems (Angel laser, Guardian countermeasures, Mole launchers). They only run on the host.")).Value;
 
-        static bool ModelsOn => I.Config.Bind("Models", "Enabled", true, "Replace the visual model of the new weapons with procedural ones.").Value;
+        internal static bool ModelsOn => I.Config.Bind("Models", "Enabled", true, "Replace the visual model of the new weapons with procedural ones.").Value;
 
         // Modelo nuevo en el prefab del arma y en todos sus montajes clonados.
         static void Reskin(MissileWeapon w, ModelSpec spec) => Reskin(w, spec, null);
@@ -189,8 +190,10 @@ namespace NuclearArsenal
             {
                 var orig = new HashSet<Mesh>();
                 Models.ApplyToMissile(w.prefab, spec, orig, fit: !w.info.hideInDisplay && extraMeshes == null);
-                if (extraMeshes != null)
-                    foreach (var mf in extraMeshes.GetComponentsInChildren<MeshFilter>(true)) if (mf.sharedMesh != null) orig.Add(mf.sharedMesh);
+                var extra = new List<GameObject>(); if (extraMeshes != null) extra.Add(extraMeshes);
+                if (donorPrefabs.TryGetValue(w.info, out var dps)) extra.AddRange(dps);
+                foreach (var go in extra.Where(x => x != null))
+                    foreach (var mf in go.GetComponentsInChildren<MeshFilter>(true)) if (mf.sharedMesh != null) orig.Add(mf.sharedMesh);
                 int n = 0;
                 foreach (var wm in added.OfType<WeaponMount>().Where(x => x.info == w.info && x.prefab != null))
                     n += Models.ApplyToMount(wm.prefab, spec, orig);
@@ -344,14 +347,58 @@ namespace NuclearArsenal
             return ApplyNextTo(enc, original, clone);
         }
 
-        // Ofrece el montaje en todo anclaje que ya admita algún arma de masa >= minMass ("anclajes grandes").
-        static int OfferByMass(Encyclopedia enc, WeaponMount clone, float minMass)
+        // Ofrece el arma en todo anclaje que ya admita algún misil de masa >= minMass ("anclajes grandes").
+        // En cada anclaje se clona el montaje del misil más pesado que ya ofrece (su soporte, posición y número),
+        // así el arma cuelga del ala o va en la bodega como ese misil. Se omiten los anclajes que ya tienen el arma.
+        static readonly List<KeyValuePair<MissileWeapon, float>> massOffers = new List<KeyValuePair<MissileWeapon, float>>();
+        static readonly Dictionary<WeaponInfo, Dictionary<WeaponMount, WeaponMount>> donorClones = new Dictionary<WeaponInfo, Dictionary<WeaponMount, WeaponMount>>();
+        static readonly Dictionary<WeaponInfo, HashSet<GameObject>> donorPrefabs = new Dictionary<WeaponInfo, HashSet<GameObject>>();
+        static bool registered;
+
+        static int OfferByMass(Encyclopedia enc, MissileWeapon w, float minMass)
         {
-            massOffers.Add(new KeyValuePair<WeaponMount, float>(clone, minMass));
-            return ApplyByMass(enc, clone, minMass);
+            massOffers.Add(new KeyValuePair<MissileWeapon, float>(w, minMass));
+            return ApplyByMass(enc, w, minMass);
         }
 
-        static int ApplyByMass(Encyclopedia enc, WeaponMount clone, float minMass)
+        static WeaponMount Donor(HardpointSet hs, float minMass) =>
+            hs.weaponOptions.Where(o => o != null && !added.Contains(o) && o.info != null && o.info.weaponPrefab != null
+                    && o.info.weaponPrefab.GetComponent<Missile>() != null && DefMass(o) >= minMass)
+                .OrderByDescending(o => DefMass(o))
+                .ThenByDescending(o => (o.jsonKey ?? "").IndexOf("single", StringComparison.OrdinalIgnoreCase) >= 0)
+                .FirstOrDefault();
+
+        // Donante para un anclaje: su misil original más pesado; si solo lo es por armas del pack, un Piledriver
+        // externo o de bodega según el tipo de anclaje (así no se pone un soporte de bodega en un ala).
+        static WeaponMount DonorFor(Encyclopedia enc, HardpointSet hs, float minMass)
+        {
+            var d = Donor(hs, minMass); if (d != null) return d;
+            bool bay = hs.weaponOptions.Any(o => o != null && IsBay(o));
+            return MissileMounts(enc).Where(m => !added.Contains(m) && IsBallistic(m) && !m.info.nuclear && !m.info.strategic && IsBay(m) == bay)
+                .OrderByDescending(m => DefMass(m)).ThenBy(m => m.ammo).FirstOrDefault();
+        }
+        static bool IsBay(WeaponMount m) => m.missileBay || (m.jsonKey ?? "").IndexOf("internal", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        static WeaponMount DonorClone(MissileWeapon w, WeaponMount donor)
+        {
+            if (!donorClones.TryGetValue(w.info, out var clones)) donorClones[w.info] = clones = new Dictionary<WeaponMount, WeaponMount>();
+            if (!donorPrefabs.TryGetValue(w.info, out var dps)) donorPrefabs[w.info] = dps = new HashSet<GameObject>();
+            if (clones.TryGetValue(donor, out var c)) return c;
+            if (registered) return null; // aviones cargados tarde: solo montajes ya registrados
+            c = Instantiate(donor); c.name = c.jsonKey = w.def.jsonKey + "_on_" + donor.jsonKey;
+            c.info = w.info;
+            c.mountName = (donor.mountName ?? "").Replace(donor.info.weaponName ?? "\u0000", w.info.weaponName);
+            if (!c.mountName.Contains(w.info.weaponName)) c.mountName = w.info.weaponName;
+            if (donor.prefab != null)
+            {
+                c.prefab = Instantiate(donor.prefab, holder.transform); c.prefab.name = c.jsonKey + "_prefab";
+                Remap(c.prefab, new Dictionary<UnityEngine.Object, UnityEngine.Object> { { donor.info, w.info }, { donor.info.weaponPrefab, w.prefab } });
+            }
+            clones[donor] = c; added.Add(c); dps.Add(donor.info.weaponPrefab);
+            return c;
+        }
+
+        static int ApplyByMass(Encyclopedia enc, MissileWeapon w, float minMass)
         {
             int n = 0;
             foreach (var ac in enc.aircraft)
@@ -360,10 +407,56 @@ namespace NuclearArsenal
                 if (wm?.hardpointSets == null) continue;
                 foreach (var hs in wm.hardpointSets)
                 {
-                    if (hs?.weaponOptions == null || hs.weaponOptions.Contains(clone)) continue;
-                    if (hs.weaponOptions.Any(o => o != null && o != clone && o.info != null && o.info.weaponPrefab != null && o.info.weaponPrefab.GetComponent<Missile>() != null && DefMass(o) >= minMass))
-                    { hs.weaponOptions.Add(clone); n++; }
+                    if (hs?.weaponOptions == null || hs.weaponOptions.Any(o => o != null && o.info == w.info)) continue;
+                    if (!hs.weaponOptions.Any(o => o != null && o.info != null && o.info.weaponPrefab != null && o.info.weaponPrefab.GetComponent<Missile>() != null && DefMass(o) >= minMass)) continue;
+                    var donor = DonorFor(enc, hs, minMass);
+                    var c = donor != null ? DonorClone(w, donor) : null;
+                    if (c == null) continue;
+                    hs.weaponOptions.Add(c); n++;
                 }
+            }
+            return n;
+        }
+
+        // Racks dobles: copia cada montaje externo de una sola arma y duplica el misil a un lado, con un adaptador encima.
+        static readonly Dictionary<WeaponMount, WeaponMount> twins = new Dictionary<WeaponMount, WeaponMount>();
+        static int TwinRacks(Encyclopedia enc, MissileWeapon w)
+        {
+            int n = 0;
+            foreach (var src in added.OfType<WeaponMount>().Where(x => x.info == w.info && x.ammo == 1 && !IsBay(x) && x.prefab != null && !twins.ContainsKey(x) && !twins.ContainsValue(x)).ToList())
+            {
+                var mms = src.prefab.GetComponentsInChildren<MountedMissile>(true);
+                if (mms.Length == 1 && mms[0].transform == src.prefab.transform) { Log.LogWarning($"[Racks] {src.jsonKey}: el misil está en la raíz del montaje, se omite."); continue; }
+                if (mms.Length != 1) { Log.LogWarning($"[Racks] {src.jsonKey}: {mms.Length} MountedMissile, se omite."); continue; }
+                var t = Instantiate(src); t.name = t.jsonKey = src.jsonKey + "_twin";
+                t.info = w.info; t.ammo = 2; t.mountName = w.info.weaponName + " x2";
+                t.mass = src.mass * 2f; t.drag = src.drag * 2f; t.RCS = src.RCS * 2f;
+                t.prefab = Instantiate(src.prefab, holder.transform); t.prefab.name = t.jsonKey + "_prefab";
+                var root = t.prefab.transform; var a = t.prefab.GetComponentInChildren<MountedMissile>(true).transform;
+                // ancho del misil en el sistema del montaje (renderers visibles del misil)
+                Bounds? bb = null;
+                foreach (var r in a.GetComponentsInChildren<Renderer>(true))
+                {
+                    if (!r.enabled || r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) continue;
+                    var mf = r.GetComponent<MeshFilter>(); if (mf == null || mf.sharedMesh == null) continue;
+                    var mb = mf.sharedMesh.bounds; var l2 = root.worldToLocalMatrix * r.transform.localToWorldMatrix;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        var c = l2.MultiplyPoint3x4(mb.center + Vector3.Scale(mb.extents, new Vector3((i & 1) * 2 - 1, (i & 2) - 1, (i & 4) / 2 - 1)));
+                        if (bb == null) bb = new Bounds(c, Vector3.zero); else { var x = bb.Value; x.Encapsulate(c); bb = x; }
+                    }
+                }
+                if (bb == null) { Log.LogWarning($"[Racks] {src.jsonKey}: sin malla, se omite."); Destroy(t.prefab); continue; }
+                float hs = bb.Value.size.x * 0.5f + 0.06f;
+                var b = Instantiate(a.gameObject, a.parent).transform; b.name = a.name + "_2";
+                Vector3 side = root.right;
+                b.position = a.position + side * hs; a.position -= side * hs;
+                b.rotation = a.rotation;
+                var box = bb.Value;
+                Models.Adapter(root, new Vector3(box.center.x, box.max.y + 0.04f, box.center.z), new Vector3(hs * 2f + 0.12f, 0.08f, Mathf.Min(box.size.z * 0.35f, 1.6f)), a.GetComponentInChildren<MeshRenderer>(true)?.sharedMaterial);
+                twins[src] = t; added.Add(t);
+                n += OfferNextTo(enc, src, t);
+                Log.LogInfo($"[Racks] {t.mountName}: rack doble a partir de '{src.jsonKey}' (separación {hs * 2f:0.##} m).");
             }
             return n;
         }
@@ -495,7 +588,7 @@ namespace NuclearArsenal
             fBlast.SetValue(c.missile, 50f);
             c.info.nuclear = false; c.info.description = desc;
             Add(c);
-            Log.LogInfo($"{longName} basado en '{baseMount.info.weaponName}' ofrecido en {OfferNextTo(enc, baseMount, c.mount) + Family(enc, c) + OfferByMass(enc, c.mount, DefMass(baseMount) * 0.6f)} anclajes.");
+            Log.LogInfo($"{longName} basado en '{baseMount.info.weaponName}' ofrecido en {OfferNextTo(enc, baseMount, c.mount) + Family(enc, c) + OfferByMass(enc, c, DefMass(baseMount) * 0.6f)} anclajes.");
             Reskin(c, model);
             return c;
         }
@@ -601,6 +694,7 @@ namespace NuclearArsenal
             foreach (var gm in enc.weaponMounts.Where(x => x != null && x.info == baseMount.info).ToList()) offered += OfferNextTo(enc, gm, a.mount);
             Log.LogInfo($"Angel: cuerpo y montaje de '{flight.info.weaponName}', anclajes de '{baseMount.info.weaponName}' (condensador {cap:0} kJ, recarga {recharge:0} kW, alcance {range:0} m; ref Medusa: {refCap:0} kJ / {refPow:0} kW), ofrecido en {offered} anclajes.");
             Reskin(a, Models.Angel());
+            a.prefab.AddComponent<WingDeploy>();
             // ---------------- ECMCM-300 Guardian ----------------
             if (B("Guardian", "Enabled", true, "ECMCM-300 Guardian: escort decoy with flares, jammer and radar.").Value)
             {
@@ -629,6 +723,7 @@ namespace NuclearArsenal
                 foreach (var gm in enc.weaponMounts.Where(x => x != null && x.info == baseMount.info).ToList()) go2 += OfferNextTo(enc, gm, gd.mount);
                 Log.LogInfo($"Guardian: jammer {gs.jamKW:0} kW / intensidad {gs.jamIntensity:0.##}, bengalas {(GuardianSuite.flarePrefab != null ? GuardianSuite.flarePrefab.name : "sin prefab")}, ofrecido en {go2} anclajes.");
                 Reskin(gd, Models.Guardian());
+                gd.prefab.AddComponent<WingDeploy>();
             }
         }
 
@@ -802,8 +897,8 @@ namespace NuclearArsenal
             bus.dartPrefab = dart.prefab; bus.burnRange = burn;
             bus.darts = B("Dandelion", "Darts", 20, "Number of kinetic darts.").Value;
             bus.vmax = B("Dandelion", "MaxSpeedMs", 1900f, "Hypersonic speed once a target is marked.").Value;
-            bus.splitAt = B("Dandelion", "SplitDistanceMeters", 2000f, "Distance to the target at which it bursts.").Value;
-            bus.spread = B("Dandelion", "PatternRadiusMeters", 12f, "Radius of the dart pattern at the intercept point.").Value;
+            bus.splitAt = B("Dandelion", "BurstDistanceMeters", 1500f, "Distance to the target at which it bursts.").Value;
+            bus.spread = B("Dandelion", "NetRadiusMeters", 20f, "Radius of the spiral net of darts as it reaches the target.").Value;
             InertDart.hitRadius = B("Dandelion", "HitRadiusMeters", 5f, "A dart passing this close to the target's centre counts as a hit (aircraft size).").Value;
             d.prefab.AddComponent<NoGameDetonate>();
             d.info.description = $"Radar-guided hypersonic air-to-air missile the size of a Tusko, with {frac * 100f:0}% of the Scythe's range ({burn / 1000f:0} km powered). Once a target is marked it accelerates to Mach {bus.vmax / 343f:0.#}; {bus.splitAt / 1000f:0.#} km from the target it bursts into {bus.darts} 40 mm kinetic darts aimed at the intercept point, which fly on by inertia (pattern radius {bus.spread:0} m).";
@@ -811,6 +906,126 @@ namespace NuclearArsenal
             Add(d);
             Log.LogInfo($"Dandelion: guía de '{scythe.info.weaponName}' (alcance Scythe {sRange / 1000f:0.#} km → {burn / 1000f:0.#} km), montajes de '{tusko.info.weaponName}', ofrecido en {n} anclajes.");
             Reskin(d, Models.Dandelion(), tusko.info.weaponPrefab);
+        }
+
+        // ---------------- KEW-AAM Saeta: dardo cinético aire-aire ----------------
+        void BuildSaeta(Encyclopedia enc)
+        {
+            if (!B("Saeta", "Enabled", true, "KEW-AAM Saeta: kinetic air-to-air missile on Scimitar hardpoints.").Value) return;
+            var sc = FindMount(enc, B("Saeta", "BaseWeapon", "AAM-36", "Air-to-air missile cloned (size, hardpoints, seeker and guidance).").Value);
+            if (sc == null) { Log.LogWarning("[Saeta] sin misil base (AAM-36 Scimitar)."); return; }
+            float cr = 0f;
+            try { cr = M(sc).CalcRange(250f, 6000f, 6000f, 200000f, 0f, out _); } catch (Exception e) { Log.LogWarning($"[Saeta] CalcRange: {e.Message}"); }
+            var w = CloneWeapon(sc, "NA_KEW_AAM", "Saeta", "KEW-AAM Saeta");
+            MakeKinetic(w);
+            var f = w.prefab.AddComponent<SaetaFlight>();
+            f.vmax = B("Saeta", "MaxSpeedMs", 2401f, "Top speed (Mach 7 = 2401 m/s).").Value;
+            f.burn = B("Saeta", "BurnSeconds", 6f, "Seconds of flight to reach top speed.").Value;
+            float rr = B("Saeta", "RangeFraction", 0.8f, "Powered range as a fraction of the base missile's range.").Value;
+            float rm = B("Saeta", "RangeMeters", 0f, "Powered range override (0 = automatic).").Value;
+            f.range = rm > 0f ? rm : (cr > 1000f ? cr * rr : 0f); f.rangeRef = M(sc); f.rangeFrac = rr;
+            f.maxG = B("Saeta", "CruiseMaxG", 60f, "Maximum lateral acceleration before the terminal phase, g.").Value;
+            f.terminalG = B("Saeta", "TerminalMaxG", 120f, "Maximum lateral acceleration in the terminal phase, g.").Value;
+            f.terminalRange = B("Saeta", "TerminalRangeMeters", 8000f, "Distance at which the terminal phase starts (seeker locked on the real target).").Value;
+            f.maxTurnDeg = B("Saeta", "MaxTurnDegS", 40f, "Maximum turn rate at low speed, deg/s.").Value;
+            f.rodKg = B("Saeta", "ImpactMassKg", 25f, "Mass that strikes the target (energy E=½mv²).").Value;
+            f.trackTolerance = B("Saeta", "TrackToleranceMeters", 300f, "Terminal phase only if the seeker's aim point is this close to the real target (otherwise it is following chaff).").Value;
+            f.hitRadius = B("Saeta", "HitDistanceMeters", 8f, "Passing this close to the target's centre counts as a hit.").Value;
+            w.info.description = $"Kinetic air-to-air missile the size of the {sc.info.weaponName} with its seeker and guidance (data link, active radar terminal). No warhead: it reaches Mach {f.vmax / 343f:0.#} {f.burn:0} s after launch and destroys the target by impact energy (E=½mv²) of its {f.rodKg:0} kg tungsten nose. Powered range {(f.range > 0f ? $"{f.range / 1000f:0.#} km" : $"{rr * 100f:0}% of the {sc.info.weaponName}'s")}, then it coasts unguided.";
+            Add(w);
+            Log.LogInfo($"[Saeta] basada en '{sc.info.weaponName}' (alcance calculado {cr / 1000f:0.#} km, propulsado {f.range / 1000f:0.#} km) ofrecida en {OfferNextTo(enc, sc, w.mount) + Family(enc, w)} anclajes.");
+            Reskin(w, Models.Saeta());
+        }
+
+        // ---------------- AVAACM: misiles de crucero lanzamisiles aire-aire ----------------
+        void BuildAvaacm(Encyclopedia enc)
+        {
+            var tusko = FindMount(enc, B("AVAACM", "SizeFrom", "Tusko-B", "Weapon whose mounts (size and hardpoints) the AVAACM use.").Value);
+            var body = FindMount(enc, B("AVAACM", "FlightBase", "AGM-99", "Cruise missile cloned for the flying body, HUD and effects.").Value);
+            if (tusko == null || body == null) { Log.LogWarning("[AVAACM] faltan armas base (Tusko-B / AGM-99)."); return; }
+            if (B("Sickle", "Enabled", true, "AVAACM-2M29 Sickle: high-altitude cruise missile carrying 2 AAM-29 Scythe.").Value)
+                MakeAvaacm(enc, tusko, body, "NA_AVAACM_2M29", "2M29 Sickle", "AVAACM-2M29 Sickle", "Sickle", "AAM-29", 2,
+                    30000f, 400f, 400f, 300f, 100000f, false, 0f, Models.Sickle());
+            if (B("Sierra2", "Enabled", true, "AVAACM-4S Sierra 2: stealthy cruise missile carrying 4 IR missiles.").Value)
+                MakeAvaacm(enc, tusko, body, "NA_AVAACM_4S", "4S Sierra 2", "AVAACM-4S Sierra 2", "Sierra2", "IRM-S2", 4,
+                    10000f, 500f, 900f, 420f, 60000f, true, 30f, Models.Sierra2());
+        }
+
+        void MakeAvaacm(Encyclopedia enc, WeaponMount tusko, WeaponMount body, string key, string shortName, string longName, string sec,
+            string childDef, int ammoDef, float altDef, float cruiseKmh, float dashKmh, float endDef, float radarDef, bool stealth, float warheadDef, ModelSpec model)
+        {
+            var child = FindMount(enc, B(sec, "Missile", childDef, "Air-to-air missile carried and launched.").Value);
+            if (child == null) { Log.LogWarning($"[{sec}] no encuentro el misil '{childDef}'."); return; }
+            float cr = 0f;
+            try { cr = M(child).CalcRange(250f, 6000f, 6000f, 200000f, 0f, out _); } catch (Exception e) { Log.LogWarning($"[{sec}] CalcRange: {e.Message}"); }
+            var w = CloneWeapon(body, key, shortName, longName);
+            float warhead = B(sec, "WarheadKg", warheadDef, "Own explosive charge, kg TNT (0 = none).").Value;
+            fBlast.SetValue(w.missile, Mathf.Max(warhead, 1f));
+            w.info.nuclear = false; w.info.strategic = false; w.info.overHorizon = true;
+            foreach (var sk in w.prefab.GetComponentsInChildren<MissileSeeker>(true)) sk.proximityFuse = false;
+            w.prefab.AddComponent<NoGameDetonate>();
+            SetMass(w, Mathf.Max(DefMass(tusko), 100f));
+            var d = w.prefab.AddComponent<AvaacmDrone>();
+            d.label = sec; d.stealth = stealth; d.warhead = warhead > 0f; d.ram = stealth;
+            d.childPrefab = child.info.weaponPrefab;
+            d.ammo = B(sec, "Missiles", ammoDef, "Missiles carried.").Value;
+            d.cruiseAlt = B(sec, "CruiseAltitudeMeters", altDef, "Cruise altitude.").Value;
+            d.cruiseSpeed = B(sec, "CruiseSpeedKmh", cruiseKmh, "Cruise speed, km/h.").Value / 3.6f;
+            d.dashSpeed = B(sec, "DashSpeedKmh", dashKmh, "Pursuit / intercept speed, km/h.").Value / 3.6f;
+            d.endurance = B(sec, "EnduranceSeconds", endDef, "Fuel endurance at cruise speed and altitude (the initial climb uses a booster).").Value;
+            d.climbRate = B(sec, "BoostClimbRateMs", 200f, "Climb rate of the launch booster up to cruise altitude.").Value;
+            float lr = B(sec, "LaunchRangeMeters", 0f, "Missile launch range. 0 = automatic from the carried missile's range.").Value;
+            d.launchRange = lr > 0f ? lr : (cr > 1000f ? cr * (stealth ? 0.6f : 0.8f) : 0f);
+            d.rangeRef = M(child); d.rangeFrac = stealth ? 0.6f : 0.8f; d.rangeFallback = stealth ? 6000f : 45000f;
+            d.searchR = B(sec, "SearchRadiusMeters", stealth ? radarDef : 20000f, "After a kill: radius around it where it looks for the next enemy aircraft.").Value;
+            d.loiterR = B(sec, "LoiterRadiusMeters", stealth ? 20000f : 6000f, "Orbit radius while loitering after a kill.").Value;
+            d.guardR = B(sec, "GuardOrbitMeters", 20000f, "Orbit radius around a marked ground or naval unit.").Value;
+            d.escortDist = B(sec, "EscortDistanceMeters", 1000f, "Distance kept from a marked friendly aircraft.").Value;
+            d.weaveDeg = B(sec, "WeaveDegrees", 40f, "Unmarked launch: heading swing either side of the launch direction.").Value;
+            d.weavePeriod = B(sec, "WeavePeriodSeconds", 60f, "Unmarked launch: period of the weave.").Value;
+            d.dataLink = B(sec, "UseDataLink", true, "Also engage enemy aircraft that friendly sensors are tracking accurately.").Value;
+            d.childFromLauncher = B(sec, "MissileOwnerIsLauncher", false, "Missiles it fires belong to the launching aircraft (true) or to itself (false).").Value;
+            if (stealth)
+            {
+                d.lowAgl = B(sec, "LowLevelMeters", 60f, "Terrain-following height during the stealthy approach.").Value;
+                d.evadeSeconds = B(sec, "EvadeSeconds", 10f, "Time it breaks away after firing before attacking again.").Value;
+                d.pulseEvery = B(sec, "RadarPulseEverySeconds", 8f, "Radar silent approach: seconds between radar pulses when no friendly sensor tracks the target.").Value;
+                d.pulseLength = B(sec, "RadarPulseSeconds", 2f, "Length of each radar pulse.").Value;
+                d.ramRadius = B(sec, "RamRadiusMeters", 12f, "Out of missiles: detonates its charge this close to the target.").Value;
+                d.gLimit = 60f;
+            }
+            var r = w.prefab.AddComponent<AvaacmRadar>();
+            r.range = B(sec, "RadarRangeMeters", radarDef, "Own radar range.").Value;
+            r.coneDeg = B(sec, "RadarConeDegrees", 60f, "Radar field of view, degrees either side of the nose.").Value;
+            WideTargeting(enc, w.info, B("AVAACM", "MarkRangeMeters", 200000f, "Maximum range at which targets can be marked for the AVAACM.").Value);
+            string cn = child.info.weaponName;
+            w.info.description = stealth
+                ? $"Stealthy subsonic jet cruise missile the size of a Tusko-B with its own radar ({r.range / 1000f:0} km) and {d.ammo} {cn}. Cruises at up to {d.cruiseAlt / 1000f:0} km and {d.cruiseSpeed * 3.6f:0} km/h ({d.endurance / 60f:0} min of fuel), up to {d.dashSpeed * 3.6f:0} km/h when intercepting. Behaves like the Sickle (marked enemy aircraft: hunts it; ground or naval unit: orbits {d.guardR / 1000f:0} km from it; friendly aircraft: escorts it at {d.escortDist / 1000f:0.#} km; no mark: weaves along the launch direction searching). When its radar finds an aircraft it drops to {d.lowAgl:0} m, follows the terrain with its radar off (pulsing it only when no friendly sensor tracks the target), fires once in range, breaks away and attacks again until the target is destroyed. Out of missiles it rams an aircraft it can catch, or dives at full speed on a ground target in reach (radars first), with its {warhead:0} kg charge; otherwise it loiters and self-destructs when out of fuel."
+                : $"Subsonic jet cruise missile the size of a Tusko-B with its own radar ({r.range / 1000f:0} km) and {d.ammo} {cn}. A booster takes it to {d.cruiseAlt / 1000f:0} km, where it cruises at {d.cruiseSpeed * 3.6f:0} km/h with {d.endurance / 60f:0} min of fuel. Marked enemy aircraft: tracks it and fires when in range, again if the target evades; after the kill it loiters looking for enemy aircraft within {d.searchR / 1000f:0} km. Marked ground or naval unit (friend or foe): orbits {d.guardR / 1000f:0} km from it and engages enemy aircraft in range. Marked friendly aircraft: escorts it at {d.escortDist / 1000f:0.#} km. No mark: weaves along the launch direction searching. Out of missiles it keeps sharing radar contacts by data link until its fuel runs out.";
+            int n = MountsFrom(enc, tusko, w, key);
+            Add(w);
+            if (B("AVAACM", "OnHeavyHardpoints", true, "Also offer the AVAACM on the large hardpoints that carry the quasi-ballistic missiles (Porcupine, Bomblet, HydraShock).").Value)
+            {
+                var heavy = MissileMounts(enc).Where(m => IsBallistic(m) && !m.info.nuclear && !m.info.strategic && !added.Contains(m)).OrderByDescending(m => DefMass(m)).FirstOrDefault();
+                if (heavy != null) n += OfferByMass(enc, w, DefMass(heavy) * 0.6f);
+            }
+            Log.LogInfo($"[{sec}] {longName}: cuerpo de '{body.info.weaponName}', montajes de '{tusko.info.weaponName}', {d.ammo}x '{cn}' (alcance calculado {cr / 1000f:0.#} km), ofrecido en {n} anclajes.");
+            Reskin(w, model, tusko.info.weaponPrefab);
+            w.prefab.AddComponent<WingDeploy>();
+            w.prefab.AddComponent<BayDoors>();
+            if (B("AVAACM", "TwinRacks", true, "Also offer double racks (x2) on the external hardpoints.").Value)
+                Log.LogInfo($"[{sec}] racks dobles en {TwinRacks(enc, w)} anclajes.");
+        }
+
+        // Marcado amplio: aire, tierra, mar, aliados y más allá del horizonte.
+        void WideTargeting(Encyclopedia enc, WeaponInfo dst, float maxRange)
+        {
+            CopyAirTargeting(enc, dst);
+            var tr = dst.targetRequirements;
+            tr.lineOfSight = false; tr.minAltitude = -1000f; tr.maxAltitude = 100000f; tr.maxSpeed = Mathf.Max(tr.maxSpeed, 5000f);
+            tr.minRange = 0f; tr.maxRange = Mathf.Max(tr.maxRange, maxRange); tr.minIR = 0f; tr.minRadar = 0f; tr.minValue = 0f; tr.minAlignment = -1f; tr.minOwnerSpeed = 0f;
+            dst.targetRequirements = tr;
+            Log.LogInfo($"[AVAACM] marcado de {dst.weaponName}: {Fmt(tr)}");
         }
 
         static bool IsBallistic(WeaponMount m) => m.info.weaponPrefab.GetComponentInChildren<BallisticMissileGuidance>(true) != null;
@@ -849,13 +1064,14 @@ namespace NuclearArsenal
             Add(bus);
             Log.LogInfo($"MIRV basado en '{baseMount.info.weaponName}' ofrecido en {OfferNextTo(enc, baseMount, bus.mount) + Family(enc, bus)} anclajes.");
 
-            mirvMount = bus.mount;
+            mirvMount = bus.mount; mirvWeapon = bus; mirvMinMass = DefMass(baseMount) * 0.6f;
             ApplyExtraHardpoints(enc);
-            Log.LogInfo($"MIRV en anclajes grandes: {OfferByMass(enc, bus.mount, DefMass(baseMount) * 0.6f)}.");
+            Log.LogInfo($"MIRV en anclajes grandes: {OfferByMass(enc, bus, DefMass(baseMount) * 0.6f)}.");
             return bus;
         }
 
         WeaponMount mirvMount;
+        MissileWeapon mirvWeapon; float mirvMinMass;
         void ApplyExtraHardpoints(Encyclopedia enc)
         {
             if (mirvMount == null) return;
@@ -866,9 +1082,26 @@ namespace NuclearArsenal
                 var wm = ac?.unitPrefab?.GetComponentInChildren<WeaponManager>(true);
                 if (wm == null) continue;
                 foreach (var s in kv[1].Split(','))
-                    if (int.TryParse(s.Trim(), out int idx) && idx >= 0 && idx < wm.hardpointSets.Length && !wm.hardpointSets[idx].weaponOptions.Contains(mirvMount))
-                        wm.hardpointSets[idx].weaponOptions.Add(mirvMount);
+                    if (int.TryParse(s.Trim(), out int idx) && idx >= 0 && idx < wm.hardpointSets.Length)
+                    {
+                        var hs = wm.hardpointSets[idx];
+                        if (hs.weaponOptions.Any(o => o != null && o.info == mirvMount.info)) continue;
+                        var d = mirvWeapon != null ? DonorFor(enc, hs, mirvMinMass) : null;
+                        var c = d != null ? DonorClone(mirvWeapon, d) : null;
+                        hs.weaponOptions.Add(c ?? mirvMount);
+                    }
             }
+        }
+
+        // Anula la aerodinámica y el control del misil base en esta instancia (sin sustentación, resistencia ni par):
+        // para los misiles cuyo vuelo integra el mod, así el juego no les añade fuerzas entre paso y paso.
+        static readonly string[] aeroZero = { "finArea", "currentFinArea", "supersonicDrag", "torque", "maxTurnRate", "uprightPreference" };
+        internal static void NeutralizeAero(Missile m)
+        {
+            if (m == null) return;
+            foreach (var f in aeroZero) { var fi = AccessTools.Field(typeof(Missile), f); if (fi != null && fi.FieldType == typeof(float)) fi.SetValue(m, 0f); }
+            foreach (var f in new[] { "liftCurve", "dragCurve" }) AccessTools.Field(typeof(Missile), f)?.SetValue(m, AnimationCurve.Constant(0f, 100f, 0f));
+            if (m.rb != null) { m.rb.drag = 0f; m.rb.angularDrag = 0f; m.rb.useGravity = false; }
         }
 
         internal static void KillMotors(Missile m)
@@ -935,7 +1168,11 @@ namespace NuclearArsenal
                 ScaleMotors(av.missile, 1f);
                 var ks = av.prefab.AddComponent<KineticSprint>();
                 ks.vmax = cKinAvSpeed.Value; ks.accel = cKinAvAccel.Value; ks.range = cKinAvRange.Value;
-                ks.turnDeg = Config.Bind("Lance", "TurnRateDegS", 30f, "Own guidance turn rate, deg/s (no angle of attack).").Value;
+                ks.turnDeg = Config.Bind("Lance", "MaxTurnDegS", 40f, "Maximum turn rate at low speed, deg/s (no angle of attack).").Value;
+                ks.maxG = Config.Bind("Lance", "CruiseMaxG", 60f, "Maximum lateral acceleration before the terminal phase, g.").Value;
+                ks.terminalG = Config.Bind("Lance", "TerminalMaxG", 120f, "Maximum lateral acceleration in the terminal phase, g.").Value;
+                ks.terminalRange = Config.Bind("Lance", "TerminalRangeMeters", 6000f, "Distance to the target at which the terminal phase starts.").Value;
+                ks.hitRadius = Config.Bind("Lance", "HitDistanceMeters", 3.5f, "Passing this close to the target's centre counts as a hit (vehicle size).").Value;
                 if (fSupDrag != null) fSupDrag.SetValue(av.missile, (float)fSupDrag.GetValue(av.missile) * 0.3f);
                 fPierce.SetValue(av.missile, (float)fPierce.GetValue(av.missile) * cKinAvPierce.Value);
                 MakeKinetic(av);
@@ -943,6 +1180,8 @@ namespace NuclearArsenal
                 Add(av);
                 Log.LogInfo($"KEW-AV basado en '{avBase.info.weaponName}' ofrecido en {OfferNextTo(enc, avBase, av.mount) + Family(enc, av)} anclajes.");
                 Reskin(av, Models.Lanza());
+                if (Config.Bind("Lance", "TwinRacks", true, "Also offer double racks (x2) wherever a single Lanza goes on an external hardpoint.").Value)
+                    Log.LogInfo($"[Lanza] racks dobles en {TwinRacks(enc, av)} anclajes.");
             }
             else Log.LogWarning("Sin base para KEW-AV.");
 
@@ -960,7 +1199,7 @@ namespace NuclearArsenal
                 tac.info.nuclear = false;
                 tac.info.description = $"Two-stage kinetic bombardment missile. The main stage climbs to {cHamApogee.Value / 1000f:0} km and separates; the second stage fires during descent, driving a {cKinTacMass.Value:0} kg tungsten rod to at least Mach {cHamMin.Value / 343f:0}. No explosive: damage comes from E=½mv².";
                 Add(tac);
-                Log.LogInfo($"KEW-T basado en '{tacBase.info.weaponName}' ofrecido en {OfferNextTo(enc, tacBase, tac.mount) + Family(enc, tac) + OfferByMass(enc, tac.mount, DefMass(tacBase) * 0.6f)} anclajes.");
+                Log.LogInfo($"KEW-T basado en '{tacBase.info.weaponName}' ofrecido en {OfferNextTo(enc, tacBase, tac.mount) + Family(enc, tac) + OfferByMass(enc, tac, DefMass(tacBase) * 0.6f)} anclajes.");
                 Reskin(tac, Models.Martillo());
                 if (ModelsOn) tac.prefab.AddComponent<StageDrop>().apogee = cHamApogee.Value;
             }
@@ -1333,6 +1572,46 @@ namespace NuclearArsenal
             rb.rotation = Quaternion.LookRotation(dir); rb.angularVelocity = Vector3.zero;
         }
 
+        // Navegación proporcional (N = 4) con límite de aceleración lateral; si el error de rumbo es grande
+        // (> 35°), primero persecución con adelanto. Devuelve la nueva velocidad, sin ángulo de ataque.
+        public static Vector3 PN(Vector3 v, float speed, Vector3 rel, Vector3 tv, float aMax, float maxTurnDeg, float dt, float N = 4f)
+        {
+            float s = Mathf.Max(v.magnitude, 1f); Vector3 dir = v / s;
+            float rate = Mathf.Min(maxTurnDeg * Mathf.Deg2Rad, aMax / Mathf.Max(speed, 1f));
+            float closing = Mathf.Max(speed - Vector3.Dot(tv, rel.normalized), 100f);
+            Vector3 lead = (rel + tv * (rel.magnitude / closing)).normalized;
+            if (Vector3.Angle(dir, lead) > 35f) return Vector3.RotateTowards(dir, lead, rate * dt, 0f) * speed;
+            Vector3 vr = tv - dir * speed;                                   // velocidad del blanco respecto al misil
+            Vector3 omega = Vector3.Cross(rel, vr) / Mathf.Max(rel.sqrMagnitude, 1f); // giro de la línea de mira
+            Vector3 a = N * Vector3.Cross(omega, dir * speed);
+            a -= Vector3.Project(a, dir);
+            a = Vector3.ClampMagnitude(a, rate * speed);
+            return (dir * speed + a * dt).normalized * speed;
+        }
+
+        // Impacto por el punto más cercano de este paso en el sistema del blanco (a varios km/s se atravesaría).
+        public static bool Hit(Missile m, Vector3 v, Unit t, float radius, float dt)
+        {
+            if (t == null || t.disabled) return false;
+            Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), vr = v - (t.rb != null ? t.rb.velocity : Vector3.zero);
+            float tc = Mathf.Clamp(Vector3.Dot(rel, vr) / Mathf.Max(vr.sqrMagnitude, 1f), 0f, dt);
+            if ((rel - vr * tc).magnitude > radius) return false;
+            m.transform.position += v * tc; m.rb.position = m.transform.position; m.rb.velocity = v;
+            Plugin.Log.LogInfo($"[{m.name}] impacto contra {t.unitName} a {vr.magnitude:0} m/s relativos (paso a {(rel - vr * tc).magnitude:0.#} m).");
+            Detonate(m, -vr.normalized);
+            return true;
+        }
+
+        // Choque con terreno u objetos en el tramo de este paso.
+        public static bool HitWorld(Missile m, Vector3 v, float dt)
+        {
+            if (!Physics.Raycast(m.transform.position, v, out var hit, v.magnitude * dt, ~0, QueryTriggerInteraction.Ignore)) return false;
+            if (hit.collider.GetComponentInParent<Missile>() == m) return false;
+            m.transform.position = hit.point; m.rb.position = hit.point; m.rb.velocity = v;
+            Detonate(m, hit.normal);
+            return true;
+        }
+
         public static float Agl(Missile m)
         {
             float alt = m.GlobalPosition().y;
@@ -1365,17 +1644,25 @@ namespace NuclearArsenal
     // KEW-AV Lanza: motor cinético hasta vmax con guiado propio; sin objetivo o pasado el alcance apaga el motor y sigue por inercia.
     public class KineticSprint : MonoBehaviour
     {
-        public float vmax = 1900f, accel = 200f, range = 30000f, turnDeg = 30f, minSpeed = 30f;
-        Missile m; float flown, slowFor; GlobalPosition last; bool has, hadTarget, burnout;
+        public float vmax = 1900f, accel = 200f, range = 30000f, turnDeg = 30f, minSpeed = 30f, maxG = 60f, terminalG = 120f, terminalRange = 6000f, hitRadius = 3.5f;
+        Missile m; float flown, slowFor; GlobalPosition last; bool has, hadTarget, burnout, init, done; Vector3 vel;
         void Awake() { m = GetComponent<Missile>(); }
         void FixedUpdate()
         {
-            if (m == null || m.disabled || !m.IsServer || m.rb == null) return;
+            if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
             var p = m.GlobalPosition(); if (has) flown += (p - last).magnitude; last = p; has = true;
             if (m.timeSinceSpawn < 0.3f) return;
-            var v = m.rb.velocity; float s = v.magnitude;
+            float dt = Time.fixedDeltaTime; var rb = m.rb;
+            if (!init)
+            {
+                init = true; vel = rb.velocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f;
+                Plugin.NeutralizeAero(m); rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            }
+            Vector3 v = vel; float s = v.magnitude;
             bool tgt = m.targetID.TryGetUnit(out var t) && t != null && !t.disabled;
             if (tgt) hadTarget = true;
+            if (tgt && Fx.Hit(m, v, t, hitRadius, dt)) { done = true; return; }
+            if (Fx.HitWorld(m, v, dt)) { done = true; return; }
             if (!burnout && (flown > range || (hadTarget && !tgt)))
             {
                 burnout = true;
@@ -1383,15 +1670,23 @@ namespace NuclearArsenal
             }
             if (burnout)
             {
-                // inercia: solo la gravedad y el rozamiento del juego; el morro sigue la trayectoria como una flecha
-                if (s > 1f) { m.rb.rotation = Quaternion.LookRotation(v); m.rb.angularVelocity = Vector3.zero; }
-                slowFor = s < minSpeed ? slowFor + Time.fixedDeltaTime : 0f;
-                if (slowFor > 2f) { Plugin.Log.LogInfo("[Lanza] sin energía."); Fx.Remove(m); m = null; }
-                return;
+                // inercia: gravedad y rozamiento leve; el morro sigue la trayectoria como una flecha
+                v += Physics.gravity * dt; v -= v * (0.02f * dt);
+                slowFor = v.magnitude < minSpeed ? slowFor + dt : 0f;
+                if (slowFor > 2f || m.timeSinceSpawn > 90f) { Plugin.Log.LogInfo("[Lanza] sin energía."); done = true; Fx.Remove(m); return; }
             }
-            float ns = Mathf.Min(s + accel * Time.fixedDeltaTime, vmax);
-            if (tgt) { Fx.Steer(m, t, turnDeg, ns); return; }
-            if (s > 1f) { m.rb.velocity = v / s * ns; m.rb.rotation = Quaternion.LookRotation(v); m.rb.angularVelocity = Vector3.zero; }
+            else
+            {
+                float ns = Mathf.Min(s + accel * dt, vmax);
+                if (tgt)
+                {
+                    Vector3 rel = t.GlobalPosition() - p, tv = t.rb != null ? t.rb.velocity : Vector3.zero;
+                    v = Fx.PN(v, ns, rel, tv, (rel.magnitude < terminalRange ? terminalG : maxG) * 9.81f, turnDeg, dt);
+                }
+                else v = v / Mathf.Max(s, 1f) * ns;
+            }
+            vel = v; rb.velocity = v;
+            if (v.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero; }
         }
     }
 
@@ -1540,6 +1835,18 @@ namespace NuclearArsenal
             t.Add(b); t.Add(b + 1); t.Add(b + 2); t.Add(b); t.Add(b + 2); t.Add(b + 3);
         }
 
+        // Caja (placa) centrada en c con tamaños sx, sy, sz.
+        public void Plate(Vector3 c, float sx, float sy, float sz)
+        {
+            Vector3 P(float x, float y, float z) => c + new Vector3(x * sx * 0.5f, y * sy * 0.5f, z * sz * 0.5f);
+            Quad(P(-1, 1, -1), P(-1, 1, 1), P(1, 1, 1), P(1, 1, -1));   // arriba
+            Quad(P(-1, -1, -1), P(1, -1, -1), P(1, -1, 1), P(-1, -1, 1)); // abajo
+            Quad(P(-1, -1, 1), P(1, -1, 1), P(1, 1, 1), P(-1, 1, 1));   // delante
+            Quad(P(-1, -1, -1), P(-1, 1, -1), P(1, 1, -1), P(1, -1, -1)); // detrás
+            Quad(P(1, -1, -1), P(1, 1, -1), P(1, 1, 1), P(1, -1, 1));   // derecha
+            Quad(P(-1, -1, -1), P(-1, -1, 1), P(-1, 1, 1), P(-1, 1, -1)); // izquierda
+        }
+
         public Mesh ToMesh(string name)
         {
             var m = new Mesh { name = name };
@@ -1551,7 +1858,8 @@ namespace NuclearArsenal
 
     internal class ModelSpec
     {
-        public string name; public float length;
+        public string name; public float length; public float maxScale; // 0 = sin límite al encajar en montajes
+        public bool trueSize; // en los montajes, a tamaño real (no se encaja en la malla original)
         public readonly Dictionary<string, MeshBuild> parts = new Dictionary<string, MeshBuild>(); // clave "grupo|r,g,b,metal"
         public MeshBuild P(string group, Color c, float metal = 0.2f)
         {
@@ -1664,30 +1972,38 @@ namespace NuclearArsenal
             var b = s.P("core", Grey, 0.3f);
             b.Lathe(new[] { -1.8f, 0.10f, -1.7f, 0.17f, 1.0f, 0.18f, 1.4f, 0.16f, 1.65f, 0.11f, 1.78f, 0.05f, 1.8f, 0f });
             s.P("core", Black, 0.5f).Lathe(new[] { -1.85f, 0f, -1.85f, 0.07f, -1.8f, 0.10f });
-            s.P("core", Dark, 0.3f).Fin(0f, 0.15f, 0.95f, -0.25f, 0.35f, -0.15f, 0.15f, 0.025f);
-            s.P("core", Dark, 0.3f).Fin(180f, 0.15f, 0.95f, -0.25f, 0.35f, -0.15f, 0.15f, 0.025f);
             s.P("core", Dark, 0.3f).Fin(45f, 0.15f, 0.3f, -1.75f, -1.25f, -1.75f, -1.55f, 0.015f);
             s.P("core", Dark, 0.3f).Fin(135f, 0.15f, 0.3f, -1.75f, -1.25f, -1.75f, -1.55f, 0.015f);
             s.P("core", Black, 0.4f).LatheAt(new Vector3(0f, -0.17f, 0f), new[] { -0.9f, 0f, -0.9f, 0.07f, 0.2f, 0.08f, 0.35f, 0f });   // toma de aire ventral
             s.P("core", Glass, 0.9f).LatheAt(new Vector3(0f, 0.18f, 0f), new[] { 0.3f, 0f, 0.3f, 0.07f, 0.45f, 0.08f, 0.6f, 0.05f, 0.66f, 0f }); // torreta láser
+            FoldingWing(s, 0.2f, 2.6f);
             return s;
         }
 
         // ECMCM-300 Guardian: célula del Angel con radomo dorsal, pods de interferencia en las puntas y dispensadores ventrales.
+        // Ala de una pieza que gira sobre un pivote dorsal (como las bombas planeadoras del juego):
+        // grupo "wing" dibujado desplegado; va plegada a lo largo del fuselaje hasta que WingDeploy la gira 90°.
+        static void FoldingWing(ModelSpec s, float y, float span, bool pods = false)
+        {
+            var w = s.P("wing", Dark, 0.3f);
+            w.Plate(new Vector3(0f, y + 0.03f, 0f), span, 0.035f, 0.34f);
+            s.P("wing", Black, 0.5f).Plate(new Vector3(0f, y, 0f), 0.12f, 0.06f, 0.12f);                // pivote
+            if (pods)
+                foreach (float x in new[] { -span * 0.5f, span * 0.5f })
+                    s.P("wing", Dark, 0.4f).LatheAt(new Vector3(x, y + 0.03f, 0f), new[] { -0.4f, 0f, -0.35f, 0.055f, 0.3f, 0.055f, 0.42f, 0f }); // pods ECM
+        }
+
         public static ModelSpec Guardian()
         {
             var s = new ModelSpec { name = "Guardian", length = 3.6f };
             var b = s.P("core", Grey, 0.3f);
             b.Lathe(new[] { -1.8f, 0.10f, -1.7f, 0.17f, 1.0f, 0.18f, 1.4f, 0.16f, 1.65f, 0.11f, 1.78f, 0.05f, 1.8f, 0f });
             s.P("core", Black, 0.5f).Lathe(new[] { -1.85f, 0f, -1.85f, 0.07f, -1.8f, 0.10f });
-            s.P("core", Dark, 0.3f).Fin(0f, 0.15f, 0.95f, -0.25f, 0.35f, -0.15f, 0.15f, 0.025f);
-            s.P("core", Dark, 0.3f).Fin(180f, 0.15f, 0.95f, -0.25f, 0.35f, -0.15f, 0.15f, 0.025f);
             s.P("core", Dark, 0.3f).Fin(45f, 0.15f, 0.3f, -1.75f, -1.25f, -1.75f, -1.55f, 0.015f);
             s.P("core", Dark, 0.3f).Fin(135f, 0.15f, 0.3f, -1.75f, -1.25f, -1.75f, -1.55f, 0.015f);
             s.P("core", Black, 0.4f).LatheAt(new Vector3(0f, -0.17f, 0f), new[] { -0.9f, 0f, -0.9f, 0.07f, 0.2f, 0.08f, 0.35f, 0f });
             s.P("core", White, 0.1f).LatheAt(new Vector3(0f, 0.2f, 0f), new[] { -0.6f, 0f, -0.55f, 0.1f, 0.2f, 0.12f, 0.45f, 0.08f, 0.6f, 0f });       // radomo
-            foreach (float x in new[] { -1.1f, 1.1f })
-                s.P("core", Dark, 0.4f).LatheAt(new Vector3(x, 0f, 0f), new[] { -0.45f, 0f, -0.4f, 0.06f, 0.35f, 0.06f, 0.5f, 0f });            // pods ECM
+            FoldingWing(s, 0.34f, 2.6f, pods: true);
             foreach (float x in new[] { -0.09f, 0.09f })
                 s.P("core", Black, 0.3f).LatheAt(new Vector3(x, -0.15f, -0.9f), new[] { -0.35f, 0f, -0.35f, 0.05f, 0.35f, 0.05f, 0.35f, 0f }); // bengalas
             return s;
@@ -1729,6 +2045,93 @@ namespace NuclearArsenal
             return s;
         }
 
+        // Aplasta en vertical las piezas añadidas desde 'from' (sección facetada y ancha de crucero furtivo).
+        static void Squash(MeshBuild mb, int from, float sy)
+        {
+            for (int i = from; i < mb.v.Count; i++)
+            {
+                var v = mb.v[i]; mb.v[i] = new Vector3(v.x, v.y * sy, v.z);
+                var n = mb.n[i]; mb.n[i] = new Vector3(n.x, n.y / sy, n.z).normalized;
+            }
+        }
+
+        // Adaptador de rack doble: viga oscura sobre los dos misiles.
+        internal static void Adapter(Transform parent, Vector3 center, Vector3 size, Material baseMat)
+        {
+            if (baseMat == null || !Plugin.ModelsOn) return;
+            var s = new ModelSpec { name = "Adapter" + size.x.ToString("0.00") };
+            s.P("core", Dark, 0.3f).Plate(Vector3.zero, size.x, size.y, size.z);
+            var go = Build(s, parent, baseMat); go.name = "NA_Adapter"; go.transform.localPosition = center;
+        }
+
+        // Célula común de los AVAACM: crucero furtivo de 6 m, sección hexagonal aplanada, cono, alas y colas negros,
+        // toma dorsal y bodega ventral con compuertas ("doorL"/"doorR") y la carga visible ("load0".."load3").
+        internal const float AvBayHx = 0.21f, AvBayY = -0.172f, AvBayZ0 = -1.9f, AvBayZ1 = 1.2f;
+        static ModelSpec Avaacm(string name, Color skin, int loads, float loadLen, float loadR)
+        {
+            var s = new ModelSpec { name = name, length = 6f, trueSize = true };
+            var b = s.P("core", skin, 0.2f); int i0 = b.v.Count;
+            b.Lathe(new[] { -3.0f, 0.21f, -2.75f, 0.34f, 1.4f, 0.36f, 1.9f, 0.33f }, 6);
+            Squash(b, i0, 0.55f);
+            var nose = s.P("core", Black, 0.45f); i0 = nose.v.Count;
+            nose.Lathe(new[] { 1.9f, 0.33f, 2.4f, 0.25f, 2.75f, 0.14f, 3.0f, 0f }, 6);              // cono negro
+            Squash(nose, i0, 0.55f);
+            var nz = s.P("core", Black, 0.5f); i0 = nz.v.Count;
+            nz.Lathe(new[] { -3.05f, 0f, -3.05f, 0.15f, -3.0f, 0.21f }, 6);
+            Squash(nz, i0, 0.55f);
+            s.P("core", Black, 0.3f).Plate(new Vector3(0f, 0.17f, -1.0f), 0.26f, 0.04f, 0.6f);          // toma de aire dorsal
+            s.P("core", Black, 0.3f).Fin(55f, 0.15f, 0.36f, -2.95f, -2.2f, -2.95f, -2.65f, 0.015f);      // colas en V negras
+            s.P("core", Black, 0.3f).Fin(125f, 0.15f, 0.36f, -2.95f, -2.2f, -2.95f, -2.65f, 0.015f);
+            // ala plegable negra
+            s.P("wing", Black, 0.3f).Plate(new Vector3(0f, 0.215f, 0.1f), 2.9f, 0.035f, 0.42f);
+            s.P("wing", Black, 0.5f).Plate(new Vector3(0f, 0.19f, 0.1f), 0.12f, 0.06f, 0.12f);
+            // bodega: interior oscuro, carga y compuertas
+            float bl = AvBayZ1 - AvBayZ0, bz = (AvBayZ0 + AvBayZ1) / 2f;
+            s.P("core", Black, 0.1f).Plate(new Vector3(0f, AvBayY + 0.07f, bz), AvBayHx * 2f, 0.01f, bl);
+            int cols = loads <= 2 ? loads : 2, rows = loads <= 2 ? 1 : 2;
+            for (int i = 0; i < loads; i++)
+            {
+                float x = cols == 1 ? 0f : (i % 2 == 0 ? -1f : 1f) * AvBayHx * 0.5f;
+                float z = rows == 1 ? bz : bz + ((i / 2) == 0 ? 1f : -1f) * bl * 0.25f;
+                s.P("load" + i, White, 0.2f).LatheAt(new Vector3(x, AvBayY + 0.03f + loadR, z), new[] { -loadLen / 2f, 0f, -loadLen / 2f + 0.05f, loadR, loadLen / 2f - 0.25f, loadR, loadLen / 2f, 0f }, 8);
+            }
+            s.P("doorL", skin, 0.2f).Plate(new Vector3(-AvBayHx / 2f, AvBayY, bz), AvBayHx, 0.012f, bl);
+            s.P("doorR", skin, 0.2f).Plate(new Vector3(AvBayHx / 2f, AvBayY, bz), AvBayHx, 0.012f, bl);
+            s.P("core", Black, 0.2f).Plate(new Vector3(0f, AvBayY - 0.006f, bz), 0.02f, 0.004f, bl);    // junta de compuertas
+            return s;
+        }
+
+        // AVAACM-2M29 Sickle: radar dorsal plano; 2 Scythe en la bodega.
+        public static ModelSpec Sickle()
+        {
+            var s = Avaacm("Sickle", Gun, 2, 2.9f, 0.085f);
+            s.P("core", White, 0.1f).Plate(new Vector3(0f, 0.18f, 0.9f), 0.4f, 0.02f, 0.9f);            // antena radar dorsal
+            return s;
+        }
+
+        // AVAACM-4S Sierra 2: más oscuro, torreta EO/IR en la barbilla; 4 IRM-S2 en la bodega (2 x 2).
+        public static ModelSpec Sierra2()
+        {
+            var s = Avaacm("Sierra2", Dark, 4, 1.45f, 0.06f);
+            s.P("core", Glass, 0.9f).LatheAt(new Vector3(0f, -0.15f, 1.65f), new[] { -0.09f, 0f, -0.08f, 0.07f, 0.08f, 0.07f, 0.09f, 0f });
+            s.P("core", Grey, 0.3f).Plate(new Vector3(0f, 0.18f, 0.9f), 0.34f, 0.02f, 0.7f);             // antena radar dorsal
+            return s;
+        }
+
+        // KEW-AAM Saeta: dardo aire-aire de 3,7 m; ojiva de tungsteno muy afilada, tracas a lo largo del cuerpo
+        // (sustentación sin ángulo de ataque) y cuatro aletas de control en delta recortado.
+        public static ModelSpec Saeta()
+        {
+            var s = new ModelSpec { name = "Saeta", length = 3.7f };
+            s.P("core", White, 0.3f).Lathe(new[] { -1.85f, 0.07f, -1.75f, 0.085f, 0.55f, 0.085f });
+            s.P("core", Orange).Lathe(new[] { 0.55f, 0.086f, 0.65f, 0.086f });
+            s.P("core", Tungsten, 0.85f).Lathe(new[] { 0.65f, 0.085f, 0.95f, 0.08f, 1.25f, 0.066f, 1.5f, 0.045f, 1.7f, 0.022f, 1.85f, 0f });
+            s.P("core", Black, 0.5f).Lathe(new[] { -1.88f, 0f, -1.88f, 0.05f, -1.85f, 0.07f });
+            Fins(s.P("core", Gun, 0.3f), 4, 45f, 0.08f, 0.035f, -1.2f, 0.45f, -0.95f, 0.2f, 0.008f);    // tracas
+            Fins(s.P("core", Dark, 0.3f), 4, 45f, 0.08f, 0.16f, -1.82f, -1.25f, -1.82f, -1.6f, 0.01f);  // aletas de cola
+            return s;
+        }
+
         public static ModelSpec Rv()
         {
             var s = new ModelSpec { name = "Mk21A", length = 1.75f };
@@ -1765,6 +2168,8 @@ namespace NuclearArsenal
         static readonly Dictionary<string, Mesh> meshes = new Dictionary<string, Mesh>();
         static readonly Dictionary<string, Bounds> specBounds = new Dictionary<string, Bounds>();
 
+        internal static readonly Quaternion Folded = Quaternion.Euler(0f, 90f, 0f);
+
         static Bounds SpecBounds(ModelSpec s)
         {
             if (specBounds.TryGetValue(s.name, out var b)) return b;
@@ -1772,7 +2177,12 @@ namespace NuclearArsenal
             foreach (var p in s.parts)
             {
                 if (p.Key.StartsWith("core") == false && s.parts.Keys.Any(k => k.StartsWith("core"))) { } // se incluyen todas las piezas
-                foreach (var v in p.Value.v) { if (first) { b = new Bounds(v, Vector3.zero); first = false; } else b.Encapsulate(v); }
+                bool wing = p.Key.StartsWith("wing|");
+                foreach (var v0 in p.Value.v)
+                {
+                    var v = wing ? Folded * v0 : v0;   // el ala cuenta plegada: así viaja en el anclaje
+                    if (first) { b = new Bounds(v, Vector3.zero); first = false; } else b.Encapsulate(v);
+                }
             }
             specBounds[s.name] = b; return b;
         }
@@ -1826,7 +2236,11 @@ namespace NuclearArsenal
             {
                 string group = kv.Key.Split('|')[0];
                 var g = root.transform.Find(group);
-                if (g == null) { g = new GameObject(group).transform; g.SetParent(root.transform, false); }
+                if (g == null)
+                {
+                    g = new GameObject(group).transform; g.SetParent(root.transform, false);
+                    if (group == "wing") g.localRotation = Folded;   // plegada hasta el lanzamiento
+                }
                 string mk = spec.name + "/" + kv.Key;
                 if (!meshes.TryGetValue(mk, out var mesh)) meshes[mk] = mesh = kv.Value.ToMesh("NA_" + mk);
                 var go = new GameObject("part");
@@ -1887,6 +2301,8 @@ namespace NuclearArsenal
                 var bb = SpecBounds(spec);
                 // escala que cabe en la malla original en largo, alto y ancho; se cuelga por arriba (lado del pilón)
                 float sc = Mathf.Min(len / Mathf.Max(bb.size.z, 0.01f), Mathf.Min(2f * hUp / Mathf.Max(bb.size.y, 0.01f), wid / Mathf.Max(bb.size.x, 0.01f)));
+                if (spec.maxScale > 0f) sc = Mathf.Min(sc, spec.maxScale);
+                if (spec.trueSize) sc = 1f;
                 var model = Build(spec, mf.transform, r.sharedMaterial);
                 model.transform.localRotation = Quaternion.LookRotation(ax, up);
                 model.transform.localScale = Vector3.one * sc;
@@ -2379,6 +2795,27 @@ namespace NuclearArsenal
         }
     }
 
+    // Despliegue del ala plegable (en todos los equipos): gira 90° sobre su pivote poco después del lanzamiento.
+    public class WingDeploy : MonoBehaviour
+    {
+        public float delay = 0.35f, time = 0.6f;
+        Missile m; readonly List<Transform> wings = new List<Transform>();
+        void Start()
+        {
+            m = GetComponent<Missile>();
+            foreach (var t in GetComponentsInChildren<Transform>(true)) if (t.name == "wing" && t.parent != null && t.parent.name == "NA_Model") wings.Add(t);
+        }
+        void Update()
+        {
+            if (m == null || wings.Count == 0) return;
+            float k = Mathf.Clamp01((m.timeSinceSpawn - delay) / time);
+            k = k * k * (3f - 2f * k);
+            var q = Quaternion.Slerp(Models.Folded, Quaternion.identity, k);
+            foreach (var w in wings) if (w != null) w.localRotation = q;
+            if (k >= 1f) enabled = false;
+        }
+    }
+
     // Marca: la lógica del misil base no puede hacerlo estallar (solo el mod, con 'allow').
     public class NoGameDetonate : MonoBehaviour { public bool allow; internal bool warned; }
 
@@ -2469,21 +2906,24 @@ namespace NuclearArsenal
     public class DandelionBus : MonoBehaviour
     {
         public GameObject dartPrefab; public int darts = 20; public float vmax = 1900f, accel = 200f, burnRange = 60000f, splitAt = 2000f, spread = 12f, turnDeg = 25f;
-        Missile m; float flown; GlobalPosition last; bool has, done;
+        Missile m; float flown; GlobalPosition last; bool has, done, init; Vector3 vel;
         void Awake() { m = GetComponent<Missile>(); if (m != null) Plugin.KillMotors(m); }
         void FixedUpdate()
         {
             if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
             var p = m.GlobalPosition(); if (has) flown += (p - last).magnitude; last = p; has = true;
             if (m.timeSinceSpawn < 0.4f) return;
-            var rb = m.rb; Vector3 v = rb.velocity; float s = v.magnitude, dt = Time.fixedDeltaTime;
+            var rb = m.rb;
+            if (!init) { init = true; vel = rb.velocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f; Plugin.NeutralizeAero(m); rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic; }
+            rb.velocity = vel; // la velocidad la lleva el mod, no la física del misil base
+            Vector3 v = vel; float s = v.magnitude, dt = Time.fixedDeltaTime;
             bool burning = flown < burnRange;
             bool hasT = m.targetID.TryGetUnit(out var t) && t != null && !t.disabled;
             float ns = burning ? Mathf.Min(s + accel * dt, hasT ? vmax : 600f) : s;
-            if (!hasT) { if (s > 1f) { rb.velocity = v / s * ns; rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero; } return; }
+            if (!hasT) { if (s > 1f) { vel = v / s * ns; rb.velocity = vel; rb.rotation = Quaternion.LookRotation(vel); rb.angularVelocity = Vector3.zero; } return; }
             float d = (t.GlobalPosition() - p).magnitude;
             if (d <= splitAt) { done = true; Split(t, Mathf.Max(ns, 300f)); return; }
-            Fx.Steer(m, t, turnDeg, ns);
+            Fx.Steer(m, t, turnDeg, ns); vel = rb.velocity;
         }
 
         void Split(Unit t, float speed)
@@ -2494,12 +2934,16 @@ namespace NuclearArsenal
             Vector3 fwd = aim.normalized, right = Vector3.Cross(Vector3.up, fwd).normalized; if (right.sqrMagnitude < 0.5f) right = transform.right;
             Vector3 up = Vector3.Cross(fwd, right);
             Unit owner = m.owner != null ? m.owner : (Unit)m;
+            foreach (var c in GetComponentsInChildren<Collider>(true)) c.enabled = false;
             for (int i = 0; i < darts; i++)
             {
-                float r = spread * Mathf.Sqrt((i + 0.5f) / darts), a = i * 137.508f * Mathf.Deg2Rad;      // patrón de girasol en el punto de intercepción
-                Vector3 dir = (aim + (right * Mathf.Cos(a) + up * Mathf.Sin(a)) * r).normalized;
-                var dm = NetworkSceneSingleton<Spawner>.i.SpawnMissile(dartPrefab, transform.position + dir * 1.5f, Quaternion.LookRotation(dir), dir * speed, null, owner);
-                if (dm != null) dm.gameObject.AddComponent<InertDart>().target = t;
+                // espiral (girasol) vista desde el blanco: la red se abre con la distancia y llega con el radio fijado
+                float r = spread * Mathf.Sqrt((i + 0.5f) / darts), a = i * 137.508f * Mathf.Deg2Rad;
+                Vector3 off = (right * Mathf.Cos(a) + up * Mathf.Sin(a)) * r;
+                Vector3 dir = (aim + off).normalized;
+                Vector3 pos = transform.position + fwd * (2f + 0.3f * i) + off * (2f / Mathf.Max(aim.magnitude, 1f));
+                var dm = NetworkSceneSingleton<Spawner>.i.SpawnMissile(dartPrefab, pos, Quaternion.LookRotation(dir), dir * speed, null, owner);
+                if (dm != null) { var d = dm.gameObject.AddComponent<InertDart>(); d.target = t; d.launchVel = dir * speed; }
             }
             Plugin.Log.LogInfo($"[Dandelion] abierto a {rel.magnitude:0} m de {t.unitName}: {darts} dardos a {speed:0} m/s hacia el punto de intercepción.");
             Fx.Remove(m);
@@ -2512,19 +2956,21 @@ namespace NuclearArsenal
     public class InertDart : MonoBehaviour
     {
         internal static float hitRadius = 5f;
-        public Unit target;
+        public Unit target; public Vector3 launchVel;
         Missile m; Vector3 vel; bool init, done;
         void Awake()
         {
             m = GetComponent<Missile>();
             if (m != null) Plugin.KillMotors(m);
             foreach (var s in GetComponentsInChildren<MissileSeeker>(true)) s.enabled = false;
+            // sin colisionadores: al nacer juntos se empujaban unos a otros y salían despedidos; el impacto lo calcula el mod
+            foreach (var c in GetComponentsInChildren<Collider>(true)) c.enabled = false;
         }
         void FixedUpdate()
         {
             if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
             float dt = Time.fixedDeltaTime;
-            if (!init) { init = true; vel = m.rb.velocity; m.rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic; }
+            if (!init) { init = true; if (m.rb.velocity.sqrMagnitude > 1f && launchVel.sqrMagnitude < 1f) launchVel = m.rb.velocity; vel = launchVel; Plugin.NeutralizeAero(m); }
             // impacto contra el blanco: punto más cercano del segmento de este paso en el sistema del blanco
             if (target != null && !target.disabled)
             {
@@ -2760,6 +3206,500 @@ namespace NuclearArsenal
             Plugin.fErr?.SetValue(__instance, Vector3.zero);
             Plugin.fSeekerTarget?.SetValue(__instance, null);
             mis.SetAimpoint(aim, Vector3.zero);
+        }
+    }
+
+    // AVAACM (Sickle / Sierra 2): misil de crucero con radar propio que lanza misiles aire-aire.
+    // Marca: avión enemigo = caza; unidad terrestre o naval (de cualquier bando) = órbita de guardia; avión aliado = escolta; sin marca = barrido en zigzag.
+    public class AvaacmDrone : MonoBehaviour
+    {
+        public string label = "AVAACM";
+        public GameObject childPrefab; public int ammo = 2;
+        public float cruiseAlt = 30000f, cruiseSpeed = 111f, dashSpeed = 111f, endurance = 300f, climbRate = 200f, gLimit = 30f;
+        public float launchRange = 40000f, refireDelay = 2f, searchR = 20000f, loiterR = 6000f, guardR = 20000f, escortDist = 1000f;
+        public float weaveDeg = 40f, weavePeriod = 60f;
+        public bool stealth, ram, warhead, dataLink = true, childFromLauncher;
+        public Missile rangeRef; public float rangeFrac = 0.8f, rangeFallback = 45000f;
+        public float lowAgl = 60f, evadeSeconds = 10f, pulseEvery = 8f, pulseLength = 2f, accurateM = 1500f, ramRadius = 12f;
+
+        enum Mark { None, EnemyAir, Ground, FriendAir }
+        class Track { public GlobalPosition pos; public Vector3 vel; public float time; }
+
+        Missile m; AvaacmRadar radar; NoGameDetonate ng;
+        bool init, boosting = true, done; Mark mark; Unit marked, target, kami; bool kamiAir;
+        GlobalPosition? center; Vector3 launchDir; float t0, fuel, glide, nextThink, nextPulse, pulseUntil, evadeUntil, lastSeen, lastLog;
+        int sPhase; float breakSide = 1f; string state = "";
+        readonly Dictionary<Unit, Track> tracks = new Dictionary<Unit, Track>();
+        readonly Dictionary<Unit, Missile> inFlight = new Dictionary<Unit, Missile>();
+        float nextShot; int fired; BayDoors doors;
+        static readonly List<Unit> buf = new List<Unit>();
+
+        void Awake()
+        {
+            m = GetComponent<Missile>(); radar = GetComponent<AvaacmRadar>(); ng = GetComponent<NoGameDetonate>();
+            if (m != null) Plugin.KillMotors(m);
+            fuel = endurance;
+        }
+
+        void Log(string s) => Plugin.Log.LogInfo($"[{label}] {s}");
+        void State(string s) { if (s != state) { state = s; Log(s); } }
+
+        // ---- contactos ----
+        internal void Saw(Unit u)
+        {
+            if (u == null || m == null) return;
+            if (!tracks.TryGetValue(u, out var t)) tracks[u] = t = new Track();
+            t.pos = u.GlobalPosition(); t.vel = u.rb != null ? u.rb.velocity : Vector3.zero; t.time = Time.time;
+        }
+
+        bool Hostile(Unit u) => u != null && !u.disabled && u != m && u.NetworkHQ != null && m.NetworkHQ != null && !ReferenceEquals(u.NetworkHQ, m.NetworkHQ);
+        bool FriendTracks(Unit u) { try { return m.NetworkHQ != null && m.NetworkHQ.IsTargetPositionAccurate(u, accurateM); } catch { return false; } }
+
+        // Posición conocida: radar propio reciente, sensores aliados, o estima por la última traza.
+        bool Known(Unit u, out GlobalPosition p, out Vector3 v)
+        {
+            v = Vector3.zero; p = default;
+            if (u == null) return false;
+            tracks.TryGetValue(u, out var tr);
+            if (tr != null && Time.time - tr.time < 3f) { v = tr.vel; p = tr.pos + tr.vel * (Time.time - tr.time); return true; }
+            if (FriendTracks(u)) { p = u.GlobalPosition(); v = u.rb != null ? u.rb.velocity : Vector3.zero; return true; }
+            if (u == marked && mark != Mark.None && tr == null) { p = u.GlobalPosition(); v = u.rb != null ? u.rb.velocity : Vector3.zero; return true; } // la marca del lanzador
+            if (tr != null && Time.time - tr.time < 30f) { v = tr.vel; p = tr.pos + tr.vel * (Time.time - tr.time); return true; }
+            return false;
+        }
+
+        IEnumerable<Unit> AirContacts(GlobalPosition here)
+        {
+            var seen = new HashSet<Unit>();
+            foreach (var kv in tracks) if (kv.Key != null && kv.Key is Aircraft && Hostile(kv.Key) && Time.time - kv.Value.time < 10f && seen.Add(kv.Key)) yield return kv.Key;
+            if (!dataLink || radar == null) yield break;
+            BattlefieldGrid.GetUnitsInRangeNonAlloc(here, radar.range, buf);
+            foreach (var u in buf.ToArray()) if (u is Aircraft && Hostile(u) && !seen.Contains(u) && FriendTracks(u) && seen.Add(u)) yield return u;
+        }
+
+        float Dist(Unit u, GlobalPosition here) => Known(u, out var p, out _) ? (p - here).magnitude : float.MaxValue;
+        float HDist(GlobalPosition a, GlobalPosition b) { var r = a - b; r.y = 0f; return r.magnitude; }
+
+        // ---- disparo ----
+        bool Busy(Unit u) { if (inFlight.TryGetValue(u, out var f) && f != null && !f.disabled) return true; return false; }
+
+        void CheckEvaded()
+        {
+            foreach (var kv in inFlight.ToList())
+                if (kv.Value == null || kv.Value.disabled)
+                {
+                    inFlight.Remove(kv.Key);
+                    if (kv.Key != null && !kv.Key.disabled) Log($"{kv.Key.unitName} ha eludido el misil.");
+                    else if (kv.Key != null) Log($"{kv.Key.unitName} destruido.");
+                }
+        }
+
+        bool TryFire(Unit u, GlobalPosition here)
+        {
+            if (!Plugin.AutoSystems || ammo <= 0 || childPrefab == null || u == null || u.disabled || Time.time < nextShot || Busy(u)) return false;
+            if (!Known(u, out var tp, out var tv)) return false;
+            Vector3 rel = tp - here; float d = rel.magnitude;
+            if (d > launchRange) return false;
+            Vector3 dir = (rel + tv * (d / 900f)).normalized;
+            float sp = Mathf.Max(m.rb.velocity.magnitude, 180f);
+            if (doors == null) doors = GetComponent<BayDoors>();
+            Unit owner = childFromLauncher && m.owner != null && !m.owner.disabled ? m.owner : (Unit)m;
+            Missile c = null;
+            try { c = NetworkSceneSingleton<Spawner>.i.SpawnMissile(childPrefab, transform.position - transform.up * 1.4f + dir * 2f, Quaternion.LookRotation(dir), dir * sp - transform.up * 15f, u, owner); }
+            catch (Exception e) { Plugin.Log.LogWarning($"[{label}] fallo al lanzar: {e.Message}"); }
+            nextShot = Time.time + refireDelay;
+            if (c == null) return false;
+            inFlight[u] = c; ammo--; doors?.Fire(fired++);
+            Log($"lanza {childPrefab.name} contra {u.unitName} a {d / 1000f:0.#} km (quedan {ammo}).");
+            return true;
+        }
+
+        // ---- vuelo ----
+        float TerrainY(GlobalPosition here, Vector3 worldPos)
+        {
+            float best = 0f;
+            foreach (float k in new[] { 0f, 2f, 5f })
+            {
+                Vector3 p = worldPos + new Vector3(m.rb.velocity.x, 0f, m.rb.velocity.z) * k;
+                if (Physics.Raycast(p + Vector3.up * 50f, Vector3.down, out var hit, 20000f, ~0, QueryTriggerInteraction.Ignore))
+                {
+                    var hu = hit.collider.GetComponentInParent<Unit>(); if (hu == m) continue;
+                    best = Mathf.Max(best, here.y - (worldPos.y - hit.point.y));
+                }
+            }
+            return best;
+        }
+
+        Vector3 HDir(GlobalPosition to, GlobalPosition here)
+        {
+            Vector3 r = to - here; r.y = 0f;
+            if (r.sqrMagnitude > 1f) return r.normalized;
+            Vector3 f = m.rb.velocity; f.y = 0f; return f.sqrMagnitude > 1f ? f.normalized : Vector3.forward;
+        }
+
+        Vector3 OrbitDir(GlobalPosition c, float R, GlobalPosition here)
+        {
+            Vector3 rel = here - c; rel.y = 0f; float d = rel.magnitude;
+            if (d > R * 1.15f) return -rel / d;
+            Vector3 rh = rel / Mathf.Max(d, 1f), tang = Vector3.Cross(Vector3.up, rh);
+            return (tang + rh * ((R - d) / R) * 2f).normalized;
+        }
+
+        void Fly(Vector3 hdir, float altY, float speed, bool terrain, GlobalPosition here, float dt)
+        {
+            var rb = m.rb; Vector3 v = rb.velocity;
+            float wantY = terrain ? TerrainY(here, transform.position) + lowAgl : altY;
+            float err = wantY - here.y;
+            // descenso limitado para nivelar sin pasarse: v = sqrt(2 a h), con a = 20 m/s²
+            float above = Mathf.Max(here.y - wantY, 0f), maxDesc = Mathf.Min(terrain ? 150f : 60f, Mathf.Sqrt(2f * 20f * above) + 3f);
+            float climb = boosting ? Mathf.Clamp(err * 0.05f, -60f, climbRate)
+                : Mathf.Clamp(err * (terrain ? 0.25f : 0.03f), -maxDesc, terrain ? 120f : speed * 0.5f);
+            // suelo de seguridad: nunca por debajo de 30 m sobre el terreno o el mar
+            float floorY = terrain ? wantY - lowAgl : (here.y < 4000f ? TerrainY(here, transform.position) : -1e6f);
+            if (here.y < floorY + 30f) climb = Mathf.Max(climb, 40f);
+            float hs = boosting ? speed : Mathf.Sqrt(Mathf.Max(speed * speed - climb * climb, 100f));
+            Vector3 vDes = hdir * hs + Vector3.up * climb;
+            Vector3 nv = v + Vector3.ClampMagnitude(vDes - v, (boosting ? 80f : gLimit) * dt);
+            rb.velocity = nv;
+            if (nv.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(nv); rb.angularVelocity = Vector3.zero; }
+            if (!boosting) fuel -= dt * Mathf.Pow(Mathf.Max(nv.magnitude / cruiseSpeed, 0.5f), 1.5f) * (here.y < 3000f ? 1.3f : 1f);
+        }
+
+        void Detonate(Vector3 normal)
+        {
+            done = true;
+            if (ng != null) ng.allow = true;
+            if (warhead) Fx.Detonate(m, normal); else Fx.Remove(m);
+        }
+
+        // ---- lógica ----
+        void FixedUpdate()
+        {
+            if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
+            float dt = Time.fixedDeltaTime;
+            if (m.timeSinceSpawn < 0.5f) return;
+            GlobalPosition here = m.GlobalPosition();
+            if (!init) Init(here);
+            if (here.y < -1f) { Log($"impacto contra el mar ({here.y:0} m)."); Detonate(Vector3.up); return; }
+            if (fuel <= 0f) { OutOfFuel(dt); return; }
+            if (boosting && here.y >= cruiseAlt * 0.95f) { boosting = false; Log($"altura de crucero alcanzada ({here.y / 1000f:0.#} km)."); }
+            CheckEvaded();
+            if (Time.time >= nextThink) { nextThink = Time.time + 0.5f; Think(here); }
+
+            // radar: siempre encendido salvo en la aproximación sigilosa del Sierra 2
+            bool silent = stealth && !boosting && kami == null && target != null && (mark != Mark.FriendAir || EscortNear(target, here));
+            if (radar != null) radar.on = !silent || Time.time < pulseUntil;
+
+            if (kami != null) { Kamikaze(here, dt); return; }
+            if (stealth && target != null && (mark != Mark.FriendAir || EscortNear(target, here)) && !boosting) { Sneak(here, dt); return; }
+
+            // vuelo de crucero
+            float alt = cruiseAlt, spd = cruiseSpeed; Vector3 hd;
+            if (target != null) TryFire(target, here);
+            switch (mark)
+            {
+                case Mark.Ground:
+                    if (marked != null && !marked.disabled) center = marked.GlobalPosition();
+                    hd = center.HasValue ? OrbitDir(center.Value, guardR, here) : HDir(here + launchDir, here);
+                    State($"guardia en órbita a {guardR / 1000f:0} km de {(marked != null ? marked.unitName : "la marca")}");
+                    break;
+                case Mark.FriendAir when marked != null && !marked.disabled:
+                    hd = Escort(here, ref alt, ref spd);
+                    break;
+                default:
+                    if (target != null && Known(target, out var tp, out var tv))
+                    {
+                        float d = (tp - here).magnitude;
+                        hd = HDir(tp + tv * Mathf.Min(d / 300f, 60f), here);
+                        if (ammo == 0 || HDist(tp, here) < launchRange * 0.3f) hd = OrbitDir(tp, Mathf.Min(launchRange * 0.4f, 15000f), here); // sin misiles o muy cerca: lo sigue rondando
+                        State($"persiguiendo a {target.unitName}");
+                    }
+                    else if (center.HasValue) { hd = OrbitDir(center.Value, loiterR, here); State($"merodeando ({loiterR / 1000f:0} km) en busca de aviones enemigos"); }
+                    else
+                    {
+                        float a = weaveDeg * Mathf.Sin(2f * Mathf.PI * (Time.time - t0) / Mathf.Max(weavePeriod, 5f));
+                        hd = Quaternion.AngleAxis(a, Vector3.up) * launchDir;
+                        State("barrido en zigzag en la dirección de lanzamiento");
+                    }
+                    break;
+            }
+            Fly(hd, alt, spd, false, here, dt);
+        }
+
+        void Init(GlobalPosition here)
+        {
+            init = true; t0 = Time.time;
+            if (launchRange <= 0f)
+            {
+                float r = 0f;
+                if (rangeRef != null) try { r = rangeRef.CalcRange(Mathf.Max(m.rb.velocity.magnitude, 150f), cruiseAlt, Mathf.Min(cruiseAlt, 8000f), 200000f, 0f, out _) * rangeFrac; } catch { }
+                launchRange = r > 1000f ? r : rangeFallback;
+                Log($"alcance de lanzamiento {launchRange / 1000f:0.#} km{(r > 1000f ? "" : " (valor por defecto)")}.");
+            }
+            launchDir = m.rb.velocity; launchDir.y = 0f; if (launchDir.sqrMagnitude < 1f) { launchDir = transform.forward; launchDir.y = 0f; }
+            launchDir.Normalize();
+            if (m.targetID.TryGetUnit(out var u) && u != null && u != m && !u.disabled)
+            {
+                marked = u;
+                bool air = u is Aircraft || u is Missile;
+                mark = air ? (Hostile(u) ? Mark.EnemyAir : Mark.FriendAir) : Mark.Ground;
+                if (mark == Mark.EnemyAir) target = u;
+                if (mark == Mark.Ground) center = u.GlobalPosition();
+            }
+            Log($"lanzado: {(mark == Mark.None ? "sin marca" : mark + " " + marked.unitName)}, {ammo} misiles, {fuel / 60f:0.#} min de combustible.");
+        }
+
+        bool EscortNear(Unit t, GlobalPosition here) =>
+            marked != null && !marked.disabled && Known(t, out var p, out _) && (p - marked.GlobalPosition()).magnitude < 15000f;
+
+        Vector3 Escort(GlobalPosition here, ref float alt, ref float spd)
+        {
+            GlobalPosition ep = marked.GlobalPosition(); Vector3 ev = marked.rb != null ? marked.rb.velocity : Vector3.zero;
+            Vector3 fw = ev; fw.y = 0f; fw = fw.sqrMagnitude > 1f ? fw.normalized : launchDir;
+            Vector3 rt = Vector3.Cross(Vector3.up, fw);
+            GlobalPosition slot = ep - fw * (escortDist * 0.7f) + rt * (escortDist * 0.7f);
+            alt = ep.y; float d = HDist(slot, here);
+            spd = Mathf.Clamp(new Vector2(ev.x, ev.z).magnitude + d * 0.05f, cruiseSpeed * 0.6f, dashSpeed);
+            State($"escoltando a {marked.unitName} a {escortDist / 1000f:0.#} km");
+            return d > 50f ? HDir(slot, here) : fw;
+        }
+
+        void Think(GlobalPosition here)
+        {
+            if (target != null && (target.disabled || !Known(target, out _, out _)))
+            {
+                if (mark != Mark.Ground) center = tracks.TryGetValue(target, out var tr) ? tr.pos : target.GlobalPosition();
+                Log(target.disabled ? $"objetivo {target.unitName} destruido." : $"contacto con {target.unitName} perdido.");
+                target = null; sPhase = 0; if (mark == Mark.EnemyAir) mark = Mark.None;
+            }
+            if (target == null)
+            {
+                var cands = AirContacts(here).Where(u => !u.disabled);
+                if (mark == Mark.Ground && !stealth) cands = cands.Where(u => Dist(u, here) <= launchRange);
+                else if (mark == Mark.FriendAir) cands = cands.Where(u => stealth ? EscortNear(u, here) : Dist(u, here) <= launchRange);
+                else if (center.HasValue && mark != Mark.Ground) cands = cands.Where(u => Known(u, out var p, out _) && HDist(p, center.Value) <= searchR);
+                target = cands.OrderBy(u => Dist(u, here)).FirstOrDefault();
+                if (target != null) { Log($"nuevo objetivo: {target.unitName} a {Dist(target, here) / 1000f:0.#} km."); sPhase = 0; }
+            }
+            // Sierra 2 sin misiles: embestida o picado
+            if (ram && ammo <= 0 && kami == null && inFlight.Count == 0) PickKamikaze(here);
+        }
+
+        // ---- Sierra 2: aproximación sigilosa a ras de suelo ----
+        void Sneak(GlobalPosition here, float dt)
+        {
+            if (!Known(target, out var tp, out var tv)) { Fly(OrbitDir(center ?? here, loiterR, here), cruiseAlt, cruiseSpeed, false, here, dt); return; }
+            // pulso de radar solo si ningún sensor aliado sigue al blanco
+            if (Time.time >= nextPulse && !FriendTracks(target)) { nextPulse = Time.time + pulseEvery; pulseUntil = Time.time + pulseLength; }
+            Vector3 toT = HDir(tp, here);
+            if (sPhase == 0)
+            {
+                State($"aproximación sigilosa a ras de suelo hacia {target.unitName}");
+                if (Busy(target) || (ammo > 0 && TryFire(target, here)))
+                {
+                    sPhase = 1; evadeUntil = Time.time + evadeSeconds; breakSide = UnityEngine.Random.value < 0.5f ? -1f : 1f;
+                }
+                float d = (tp - here).magnitude;
+                Fly(HDir(tp + tv * Mathf.Min(d / dashSpeed, 30f), here), 0f, dashSpeed, true, here, dt);
+            }
+            else
+            {
+                State("rotura y evasión tras el disparo");
+                Fly(Quaternion.AngleAxis(130f * breakSide, Vector3.up) * toT, 0f, dashSpeed, true, here, dt);
+                if (Time.time > evadeUntil && !Busy(target)) { sPhase = 0; Log($"{target.unitName} sigue activo: nuevo ataque."); }
+            }
+        }
+
+        // ---- Sierra 2 sin misiles ----
+        void PickKamikaze(GlobalPosition here)
+        {
+            float reach = fuel / Mathf.Pow(dashSpeed / cruiseSpeed, 1.5f); // segundos a velocidad máxima
+            foreach (var u in AirContacts(here).OrderBy(x => Dist(x, here)))
+                if (Known(u, out var p, out var v) && Intercept(p - here, v, dashSpeed, out float ti) && ti < reach * 0.9f)
+                { kami = u; kamiAir = true; Log($"sin misiles: embestida contra {u.unitName} (intercepción en {ti:0} s)."); return; }
+            if (radar == null) return;
+            BattlefieldGrid.GetUnitsInRangeNonAlloc(here, Mathf.Min(radar.range, reach * dashSpeed), buf);
+            var g = buf.Where(u => Hostile(u) && !(u is Aircraft) && !(u is Missile) && Known(u, out _, out _))
+                .OrderBy(u => (u.radar is Radar || u.GetComponentInChildren<Radar>(true) != null) ? 0 : 1).ThenBy(u => (u.GlobalPosition() - here).sqrMagnitude).FirstOrDefault();
+            if (g != null) { kami = g; kamiAir = false; Log($"sin misiles: picado contra {g.unitName}{(g.radar is Radar ? " (radar)" : "")}."); }
+        }
+
+        static bool Intercept(Vector3 rel, Vector3 tv, float s, out float t)
+        {
+            float a = Vector3.Dot(tv, tv) - s * s, b = 2f * Vector3.Dot(rel, tv), c = Vector3.Dot(rel, rel);
+            t = -1f;
+            if (Mathf.Abs(a) < 1e-3f) { if (b < 0f) t = -c / b; return t > 0f; }
+            float disc = b * b - 4f * a * c; if (disc < 0f) return false;
+            float sq = Mathf.Sqrt(disc), t1 = (-b - sq) / (2f * a), t2 = (-b + sq) / (2f * a);
+            t = Mathf.Min(t1, t2); if (t <= 0f) t = Mathf.Max(t1, t2);
+            return t > 0f;
+        }
+
+        void Kamikaze(GlobalPosition here, float dt)
+        {
+            if (kami.disabled) { Log($"{kami.unitName} ya destruido."); kami = null; return; }
+            var rb = m.rb; Vector3 v = rb.velocity;
+            // impacto: punto más cercano de este paso en el sistema del blanco
+            Vector3 rel = kami.GlobalPosition() - here, vr = v - (kami.rb != null ? kami.rb.velocity : Vector3.zero);
+            float tc = Mathf.Clamp(Vector3.Dot(rel, vr) / Mathf.Max(vr.sqrMagnitude, 1f), 0f, dt * 2f);
+            if ((rel - vr * tc).magnitude <= (kamiAir ? ramRadius : ramRadius + 6f)) { Log($"impacto contra {kami.unitName}."); Detonate(-vr.normalized); return; }
+            if (!kamiAir && Physics.Raycast(transform.position, v, out var hit, v.magnitude * dt * 2f + 5f, ~0, QueryTriggerInteraction.Ignore) && hit.collider.GetComponentInParent<Unit>() != m)
+            { Log($"impacto en {hit.collider.name} junto a {kami.unitName} ({rel.magnitude:0} m)."); Detonate(hit.normal); return; }
+            float s = Mathf.Min(v.magnitude + 40f * dt, dashSpeed);
+            Fx.Steer(m, kami, kamiAir ? 25f : 35f, Mathf.Max(s, 120f));
+            fuel -= dt * Mathf.Pow(Mathf.Max(s / cruiseSpeed, 0.5f), 1.5f);
+            State(kamiAir ? $"embistiendo a {kami.unitName}" : $"picado contra {kami.unitName}");
+        }
+
+        void OutOfFuel(float dt)
+        {
+            if (warhead) { Log("sin combustible: autodestrucción."); Detonate(Vector3.up); return; }
+            glide += dt; var rb = m.rb;
+            if (rb.velocity.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(rb.velocity); rb.angularVelocity = Vector3.zero; }
+            if (glide > 3f) { Log("sin combustible."); done = true; Fx.Remove(m); }
+        }
+    }
+
+    // Radar de los AVAACM: busca en un cono frontal, comparte los contactos con la facción (data link) y avisa al dron.
+    public class AvaacmRadar : TargetDetector
+    {
+        public float range = 100000f, coneDeg = 60f, interval = 1f;
+        public bool on = true;
+        static readonly List<Unit> buf = new List<Unit>();
+        static readonly FieldInfo fInterval = AccessTools.Field(typeof(TargetDetector), "checkInterval");
+        AvaacmDrone drone; int found;
+
+        protected override void Awake()
+        {
+            attachedUnit = GetComponent<Unit>(); scanner = transform; shared = true; activated = true;
+            visualRange = range; maxSpeed = 1000f; rotators = new Rotator[0];
+            fInterval?.SetValue(this, interval);
+            if (attachedUnit != null) attachedUnit.radar = this;
+            drone = GetComponent<AvaacmDrone>();
+            base.Awake();
+        }
+
+        public override float GetRadarRange() => range;
+
+        protected override void TargetSearch()
+        {
+            activated = on;
+            var u = attachedUnit as Missile;
+            if (!on || u == null || u.disabled || !u.IsServer || !Plugin.AutoSystems || u.timeSinceSpawn < 1f) return;
+            GlobalPosition here = u.GlobalPosition(); int n = 0;
+            Vector3 fw = transform.forward; fw.y = 0f; fw = fw.sqrMagnitude > 0.01f ? fw.normalized : Vector3.forward;
+            BattlefieldGrid.GetUnitsInRangeNonAlloc(here, range, buf);
+            foreach (var t in buf)
+            {
+                if (t == null || t.disabled || t == u || t.NetworkHQ == null || ReferenceEquals(t.NetworkHQ, u.NetworkHQ) || t is Missile) continue;
+                Vector3 rel = t.GlobalPosition() - here; Vector3 h = rel; h.y = 0f;
+                if (h.sqrMagnitude > 1f && Vector3.Angle(fw, h) > coneDeg) continue;
+                Vector3 a = transform.position, b = t.transform.position + Vector3.up * 2f;
+                bool blocked = false;
+                foreach (var hh in Physics.RaycastAll(a, b - a, (b - a).magnitude, ~0, QueryTriggerInteraction.Ignore))
+                { var hu = hh.collider.GetComponentInParent<Unit>(); if (hu != t && hu != u) { blocked = true; break; } }
+                if (blocked) continue;
+                DetectTarget(t); drone?.Saw(t); n++;
+            }
+            if (n != found) { found = n; Plugin.Log.LogInfo($"[{drone?.label}] radar: {n} contactos enemigos."); }
+        }
+    }
+
+    // Compuertas de la bodega de los AVAACM: se abren al lanzar y se cierran a los 2,5 s; la carga lanzada desaparece.
+    public class BayDoors : MonoBehaviour
+    {
+        Transform dl, dr; readonly Dictionary<int, Transform> loads = new Dictionary<int, Transform>();
+        float openUntil = -1f, k; Vector3 pl, pr;
+        void Start()
+        {
+            foreach (var t in GetComponentsInChildren<Transform>(true))
+            {
+                if (t.parent == null || t.parent.name != "NA_Model") continue;
+                if (t.name == "doorL") dl = t; else if (t.name == "doorR") dr = t;
+                else if (t.name.StartsWith("load") && int.TryParse(t.name.Substring(4), out int i)) loads[i] = t;
+            }
+            pl = new Vector3(-Models.AvBayHx, Models.AvBayY, 0f); pr = new Vector3(Models.AvBayHx, Models.AvBayY, 0f);
+        }
+        public void Fire(int i)
+        {
+            openUntil = Time.time + 2.5f;
+            if (loads.TryGetValue(i, out var t) && t != null) t.gameObject.SetActive(false);
+        }
+        void Update()
+        {
+            if (dl == null && dr == null) return;
+            float target = Time.time < openUntil ? 1f : 0f;
+            if (Mathf.Approximately(k, target)) return;
+            k = Mathf.MoveTowards(k, target, Time.deltaTime / 0.4f);
+            Hinge(dl, pl, -100f * k); Hinge(dr, pr, 100f * k);
+        }
+        static void Hinge(Transform t, Vector3 pivot, float a)
+        {
+            if (t == null) return;
+            var q = Quaternion.AngleAxis(a, Vector3.forward);
+            t.localRotation = q; t.localPosition = pivot - q * pivot;
+        }
+    }
+
+    // KEW-AAM Saeta: el buscador y el guiado del Scimitar fijan el punto de puntería (data link y radar activo);
+    // el vuelo es propio: acelera hasta Mach 7 en 6 s, gira sin ángulo de ataque con límite de g, e impacta por punto más cercano.
+    public class SaetaFlight : MonoBehaviour
+    {
+        public float vmax = 2401f, burn = 6f, range = 0f, maxG = 60f, terminalG = 120f, terminalRange = 8000f, trackTolerance = 150f, maxTurnDeg = 40f, rodKg = 25f, hitRadius = 8f, rangeFrac = 0.8f;
+        bool wasTerminal;
+        public Missile rangeRef; static float cachedRange;
+        static readonly FieldInfo fAim = AccessTools.Field(typeof(Missile), "aimPoint"), fTVel = AccessTools.Field(typeof(Missile), "targetVel");
+        Missile m; float flown, v0 = -1f; GlobalPosition last; bool has, coast, done; Vector3 vel;
+        void Awake() { m = GetComponent<Missile>(); if (m != null) Plugin.KillMotors(m); }
+        void FixedUpdate()
+        {
+            if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
+            float dt = Time.fixedDeltaTime; var rb = m.rb; GlobalPosition here = m.GlobalPosition();
+            if (has) flown += (here - last).magnitude; last = here; has = true;
+            if (m.timeSinceSpawn < 0.15f) return;
+            if (v0 < 0f)
+            {
+                vel = rb.velocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f;
+                v0 = vel.magnitude; rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+                Plugin.NeutralizeAero(m); rb.mass = rodKg;
+                if (range <= 0f)
+                {
+                    if (cachedRange <= 0f && rangeRef != null)
+                        try { cachedRange = rangeRef.CalcRange(250f, 6000f, 6000f, 200000f, 0f, out _) * rangeFrac; } catch { }
+                    range = cachedRange > 1000f ? cachedRange : 24000f;
+                    Plugin.Log.LogInfo($"[Saeta] alcance propulsado {range / 1000f:0.#} km.");
+                }
+            }
+            Vector3 v = vel; float s = v.magnitude;
+            bool tgt = m.targetID.TryGetUnit(out var t) && t != null && !t.disabled;
+            if (tgt && Fx.Hit(m, v, t, hitRadius, dt)) { done = true; return; }
+            if (Fx.HitWorld(m, v, dt)) { done = true; return; }
+            if (here.y < -1f) { done = true; Fx.Remove(m); return; }
+            if (!coast && (flown > range || !tgt))
+            {
+                coast = true;
+                Plugin.Log.LogInfo($"[Saeta] fin del vuelo propulsado ({(tgt ? "alcance" : "blanco perdido")}) a {s:0} m/s.");
+            }
+            if (!coast)
+            {
+                float ns = Mathf.Lerp(v0, vmax, Mathf.Clamp01(m.timeSinceSpawn / Mathf.Max(burn, 0.1f)));
+                // punto de puntería del buscador del Scimitar (enlace de datos / radar activo); en la fase terminal,
+                // si el buscador sigue al blanco (no a un señuelo), la posición real del blanco
+                var ap = (GlobalPosition)fAim.GetValue(m); var tv = (Vector3)fTVel.GetValue(m);
+                Vector3 tr = t.GlobalPosition() - here; Vector3 ttv = t.rb != null ? t.rb.velocity : Vector3.zero;
+                bool noAim = ap.x == 0f && ap.y == 0f && ap.z == 0f;
+                bool onTarget = noAim || (ap - t.GlobalPosition()).magnitude < trackTolerance;
+                bool terminal = tr.magnitude < terminalRange && onTarget;
+                Vector3 r = terminal || noAim ? tr : ap - here; Vector3 rv = terminal || noAim ? ttv : tv;
+                if (terminal && !wasTerminal) { wasTerminal = true; Plugin.Log.LogInfo($"[Saeta] fase terminal a {tr.magnitude:0} m de {t.unitName}."); }
+                v = r.sqrMagnitude > 1f ? Fx.PN(v, ns, r, rv, (terminal ? terminalG : maxG) * 9.81f, maxTurnDeg, dt) : v / s * ns;
+            }
+            else
+            {
+                v += Physics.gravity * dt; v -= v * (0.03f * dt);
+                if (m.timeSinceSpawn > 60f || v.magnitude < 250f) { done = true; Fx.Remove(m); return; }
+            }
+            vel = v; rb.velocity = v; rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero;
         }
     }
 }
