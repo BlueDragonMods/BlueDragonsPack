@@ -1,6 +1,6 @@
 # BlueDragon's Pack
 
-A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.12.2).** Expect balance changes and bugs.
+A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.12.2; v0.13.0 in testing).** Expect balance changes and bugs.
 
 Everything is built at runtime from the game's own weapons, so the pack is a single DLL and doesn't ship any game assets. The new 3D models are generated procedurally in code. All new weapons appear in the normal loadout screen on the aircraft, launchers and cargo bays listed below.
 
@@ -48,6 +48,19 @@ Both escort the launching aircraft, or any friendly unit you mark:
   - Once a target is marked it accelerates to **Mach 5.5**.
   - **2 km** out it bursts into **20 kinetic 40 mm darts** aimed at the intercept point, which fly on by inertia.
 
+### Air-to-air cruise missiles (Tusko-B hardpoints) — *v0.13.0, in testing*
+Stealthy jet cruise missiles the size of a Tusko-B, with their own radar (shared with your faction by data link) and a load of air-to-air missiles. What they do depends on what you mark:
+- **Enemy aircraft:** they hunt it and fire when it is in range, firing again if it evades. After the kill they look for the next enemy aircraft within 20 km.
+- **Ground or naval unit (friend or foe):** they orbit 20 km from it and engage enemy aircraft in range.
+- **Friendly aircraft:** they escort it at 1 km and engage enemy aircraft that come into range.
+- **Nothing:** they fly in the launch direction weaving left and right (like a torpedo) so their radar covers the sides, and attack what they find.
+
+- **AVAACM-2M29 Sickle**: carries **2 AAM-29 Scythe**. A booster takes it to **30 km**, where it cruises at **400 km/h** with **5 minutes** of fuel and a 100 km radar. Out of missiles, it keeps flying and sharing radar contacts until its fuel runs out.
+- **AVAACM-4S Sierra 2**: carries **4 IRM-S2**. Cruises at up to **10 km** and **500 km/h** (up to **900 km/h** when intercepting), **7 minutes** of fuel, 60 km radar.
+  - When its radar finds an aircraft it drops to **60 m**, follows the terrain with its **radar off** (pulsing it only when no friendly sensor is tracking the target), fires once in range, breaks away and attacks again until the target is destroyed.
+  - After a kill it hunts the next aircraft the same way, or climbs back and orbits 20 km from the last target.
+  - Out of missiles it **rams** an aircraft it can catch or, failing that, **dives at full speed** onto a ground target in reach (radars first) with its **30 kg charge**. Otherwise it loiters and self-destructs when out of fuel.
+
 ### Deployable launchers (cargo bays, like the Munitions Container)
 Both containers are air-dropped by parachute or unloaded from the ramp, and can be destroyed like any container.
 - **AVMH-468 Mole**: holds **4 AGM-68**. Cold-launches them one at a time at enemy ground vehicles within 15 km.
@@ -68,7 +81,7 @@ Every value can be tuned in `BepInEx/config/bluedragon.nuclearoption.pack.cfg` (
 
 ## Multiplayer
 - **Everyone in the session needs the pack installed**, because the new weapons are networked units.
-- All automatic systems (Angel laser, Guardian countermeasures, Mole launchers) run **only on the host**. The host can disable them with `[General] HostAutomaticSystems = false`.
+- All automatic systems (Angel laser, Guardian countermeasures, Mole launchers, AVAACM radars and launches) run **only on the host**. The host can disable them with `[General] HostAutomaticSystems = false`.
 
 ## Building from source
 ```
