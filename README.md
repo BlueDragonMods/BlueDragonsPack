@@ -1,6 +1,6 @@
 # BlueDragon's Pack
 
-A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.12.2; v0.13.0 in testing).** Expect balance changes and bugs.
+A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.12.2; v0.16.0 in testing).** Expect balance changes and bugs.
 
 Everything is built at runtime from the game's own weapons, so the pack is a single DLL and doesn't ship any game assets. The new 3D models are generated procedurally in code. All new weapons appear in the normal loadout screen on the aircraft, launchers and cargo bays listed below.
 
@@ -11,7 +11,8 @@ Everything is built at runtime from the game's own weapons, so the pack is a sin
 - **UGM-133N Trident II (MIRV)**: ballistic missile whose bus releases **6 independent 10 kt reentry vehicles** during descent, spread over the target area. Each RV airbursts about **75 m above the ground** (radar altimeter). Ships with a ground launcher variant of the MSV Ballistic Missile Launcher.
 
 ### Kinetic (no explosive: damage = ½mv² on impact)
-- **KEW-AV Lanza**: anti-vehicle kinetic missile with AGM-68 guidance and hardpoints. Accelerates a 100 kg penetrator to **Mach 5.5**, range 30 km. Flight control is its own and has no angle of attack, so it stays accurate at hypersonic speed. With no target, or past its range, it coasts on inertia until it hits something or runs out of energy.
+- **KEW-AV Lanza**: anti-vehicle kinetic missile with AGM-68 guidance and hardpoints, also on **double racks (x2)** wherever a single one fits on an external hardpoint. Accelerates a 100 kg penetrator to **Mach 5.5**, range 30 km. Flight control is its own (no angle of attack, none of the AGM-68's aerodynamics): proportional navigation up to 60 g, **120 g in the last 6 km**, and a hit counts when it passes within 3.5 m of the target. With no target, or past its range, it coasts on inertia until it hits something or runs out of energy.
+- **KEW-AAM Saeta** *(v0.16.0, in testing)*: kinetic air-to-air missile the size of the AAM-36 Scimitar, on its hardpoints and racks, with the Scimitar's seeker (data link, then active radar; chaff and jamming work on it). No warhead: it reaches **Mach 7 six seconds after launch**, steers by proportional navigation up to 60 g and, in the last 8 km, **up to 120 g** onto the aircraft if the seeker is following it. A 25 kg tungsten nose does the damage. Powered range is 80% of the Scimitar's, then it coasts unguided.
 - **KEW-T Martillo**: two-stage kinetic bombardment missile. The main stage climbs to **70 km** and separates (the spent stage visibly falls away). The second stage fires on the way down and drives a **4 t tungsten rod** to **Mach 10+**.
 
 ### Smart submunitions
@@ -46,10 +47,10 @@ Both escort the launching aircraft, or any friendly unit you mark:
   - Its **150 km air/surface radar** shares every enemy contact with your faction by data link, so others can mark and attack them.
 - **HSAAM-S20 Dandelion**: radar-guided air-to-air missile the size of a Tusko-B (Tusko-B hardpoints), with 75% of the Scythe's range.
   - Once a target is marked it accelerates to **Mach 5.5**.
-  - **2 km** out it bursts into **20 kinetic 40 mm darts** aimed at the intercept point, which fly on by inertia.
+  - **1.5 km** out it bursts into **20 kinetic 40 mm darts** that form a **spiral net** (seen from the target) opening to a 20 m radius at the intercept point; they fly on by inertia.
 
-### Air-to-air cruise missiles (Tusko-B hardpoints) — *v0.13.0, in testing*
-Stealthy jet cruise missiles the size of a Tusko-B, with their own radar (shared with your faction by data link) and a load of air-to-air missiles. What they do depends on what you mark:
+### Air-to-air cruise missiles — *v0.16.0, in testing*
+6 m stealthy jet cruise missiles with a black nose, wings and tail, their own radar (shared with your faction by data link) and a **ventral weapons bay** whose doors open to launch each air-to-air missile. They mount on **Tusko-B hardpoints**, on the **large hardpoints** of the quasi-ballistic missiles (wing pylons, bays and ship launchers) and on **double racks (x2)** on external hardpoints. What they do depends on what you mark:
 - **Enemy aircraft:** they hunt it and fire when it is in range, firing again if it evades. After the kill they look for the next enemy aircraft within 20 km.
 - **Ground or naval unit (friend or foe):** they orbit 20 km from it and engage enemy aircraft in range.
 - **Friendly aircraft:** they escort it at 1 km and engage enemy aircraft that come into range.
@@ -57,7 +58,7 @@ Stealthy jet cruise missiles the size of a Tusko-B, with their own radar (shared
 
 - **AVAACM-2M29 Sickle**: carries **2 AAM-29 Scythe**. A booster takes it to **30 km**, where it cruises at **400 km/h** with **5 minutes** of fuel and a 100 km radar. Out of missiles, it keeps flying and sharing radar contacts until its fuel runs out.
 - **AVAACM-4S Sierra 2**: carries **4 IRM-S2**. Cruises at up to **10 km** and **500 km/h** (up to **900 km/h** when intercepting), **7 minutes** of fuel, 60 km radar.
-  - When its radar finds an aircraft it drops to **60 m**, follows the terrain with its **radar off** (pulsing it only when no friendly sensor is tracking the target), fires once in range, breaks away and attacks again until the target is destroyed.
+  - When its radar finds an aircraft it drops to **60 m** (never below 30 m over land or sea), follows the terrain with its **radar off** (pulsing it only when no friendly sensor is tracking the target), fires once in range, breaks away and attacks again until the target is destroyed.
   - After a kill it hunts the next aircraft the same way, or climbs back and orbits 20 km from the last target.
   - Out of missiles it **rams** an aircraft it can catch or, failing that, **dives at full speed** onto a ground target in reach (radars first) with its **30 kg charge**. Otherwise it loiters and self-destructs when out of fuel.
 
