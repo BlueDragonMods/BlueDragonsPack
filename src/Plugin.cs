@@ -11,13 +11,13 @@ using HarmonyLib;
 using Mirage;
 using UnityEngine;
 
-[assembly: System.Reflection.AssemblyVersion("0.16.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.16.0.0")]
+[assembly: System.Reflection.AssemblyVersion("0.18.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.18.1.0")]
 [assembly: System.Reflection.AssemblyTitle("BlueDragon's Pack")]
 
 namespace NuclearArsenal
 {
-    [BepInPlugin(GUID, "BlueDragon's Pack", "0.16.0")]
+    [BepInPlugin(GUID, "BlueDragon's Pack", "0.18.1")]
     public class Plugin : BaseUnityPlugin
     {
         public const string GUID = "bluedragon.nuclearoption.pack";
@@ -130,6 +130,9 @@ namespace NuclearArsenal
             foreach (var sm in typeof(Spawner).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Where(x => x.Name == "SpawnMissile" && x.ReturnType == typeof(Missile)))
                 h.Patch(sm, postfix: new HarmonyMethod(typeof(AngelDrone), nameof(AngelDrone.SpawnPost)));
             h.Patch(AccessTools.Method(typeof(BallisticMissileGuidance), "Initialize"), postfix: new HarmonyMethod(typeof(Mirv), nameof(Mirv.GuidanceInitPost)));
+            h.Patch(AccessTools.Method(typeof(Gun), "Fire"), prefix: new HarmonyMethod(typeof(TriggerLimiter), nameof(TriggerLimiter.FirePre)));
+            h.Patch(AccessTools.Method(typeof(Gun), "FixedUpdate"), prefix: new HarmonyMethod(typeof(TriggerLimiter), nameof(TriggerLimiter.FixedPre)),
+                postfix: new HarmonyMethod(typeof(TriggerLimiter), nameof(TriggerLimiter.FixedPost)));
             UnityEngine.SceneManagement.SceneManager.sceneLoaded += (sc, mode) =>
             {
                 if (!built) return;
@@ -169,6 +172,7 @@ namespace NuclearArsenal
             Safe("Dandelion", () => BuildDandelion(enc));
             Safe("AVAACM", () => BuildAvaacm(enc));
             Safe("Saeta", () => BuildSaeta(enc));
+            Safe("Guns", () => BuildGuns(enc));
 
             Register(enc); registered = true;
             Log.LogInfo($"Arsenal listo: {added.Count} definiciones nuevas.");
@@ -461,10 +465,41 @@ namespace NuclearArsenal
             return n;
         }
 
+        // Anclajes externos de aeronave: los que ofrecen algún arma externa (misil, bomba o contenedor), no bodegas,
+        // carga, tropas ni cañones internos. "Centrales": además, todos sus puntos sobre el eje longitudinal.
+        static readonly List<KeyValuePair<WeaponMount, bool>> externalOffers = new List<KeyValuePair<WeaponMount, bool>>();
+        static bool IsExternalSet(HardpointSet hs) =>
+            hs?.weaponOptions != null && hs.weaponOptions.Any(o => o != null && o.info != null && !IsBay(o) && !o.Cargo && !o.Troops && !o.turret
+                && (o.info.missile || o.info.bomb || o.info.gun || (o.info.weaponPrefab != null && o.info.weaponPrefab.GetComponent<Missile>() != null)));
+        static bool IsCentralSet(AircraftDefinition ac, HardpointSet hs, float maxX)
+        {
+            if (hs.hardpoints == null || hs.hardpoints.Count == 0) return false;
+            var root = ac.unitPrefab.transform;
+            return hs.hardpoints.All(h => h?.transform != null && Mathf.Abs(root.InverseTransformPoint(h.transform.position).x) <= maxX);
+        }
+        static int OfferExternal(Encyclopedia enc, WeaponMount m, bool centralOnly)
+        {
+            if (!externalOffers.Any(kv => kv.Key == m)) externalOffers.Add(new KeyValuePair<WeaponMount, bool>(m, centralOnly));
+            int n = 0;
+            foreach (var ac in enc.aircraft)
+            {
+                var wm = ac?.unitPrefab?.GetComponentInChildren<WeaponManager>(true);
+                if (wm?.hardpointSets == null) continue;
+                foreach (var hs in wm.hardpointSets)
+                {
+                    if (!IsExternalSet(hs) || hs.weaponOptions.Contains(m)) continue;
+                    if (centralOnly && !IsCentralSet(ac, hs, 0.6f)) continue;
+                    hs.weaponOptions.Add(m); n++;
+                }
+            }
+            return n;
+        }
+
         static void ReapplyOffers()
         {
             var enc = Encyclopedia.i; if (enc == null) return;
             int n = 0;
+            foreach (var kv in externalOffers.ToList()) n += OfferExternal(enc, kv.Key, kv.Value);
             foreach (var kv in offers) n += ApplyNextTo(enc, kv.Key, kv.Value);
             foreach (var kv in massOffers) n += ApplyByMass(enc, kv.Key, kv.Value);
             if (I.cMirv.Value) I.ApplyExtraHardpoints(enc);
@@ -907,6 +942,171 @@ namespace NuclearArsenal
             Log.LogInfo($"Dandelion: guía de '{scythe.info.weaponName}' (alcance Scythe {sRange / 1000f:0.#} km → {burn / 1000f:0.#} km), montajes de '{tusko.info.weaponName}', ofrecido en {n} anclajes.");
             Reskin(d, Models.Dandelion(), tusko.info.weaponPrefab);
         }
+
+        // ---------------- cañones: GAU-15X Repeater y SGAU-60 Splinter ----------------
+        static readonly FieldInfo gFireRate = AccessTools.Field(typeof(Gun), "fireRate"), gMagCap = AccessTools.Field(typeof(Gun), "magazineCapacity"),
+            gMags = AccessTools.Field(typeof(Gun), "magazines"), gGuided = AccessTools.Field(typeof(Gun), "guidedProjectile"),
+            gSpread = AccessTools.Field(typeof(Gun), "bulletSpread"), gStartLoaded = AccessTools.Field(typeof(Gun), "startLoaded");
+
+        // Sonido: copia los clips, el tono y el volumen de un cañón del juego (y el ajuste de sus fuentes de audio).
+        static readonly string[] gunSoundFields = { "fireSounds", "fireStart", "fireSustained", "fireEnd", "volume", "pitch", "pitchVariation", "modifyPitch", "startPitchMultiplier", "pitchClimbRate", "startPitch" };
+        static Gun[] allGuns;
+        static Gun FindGun(string namePart)
+        {
+            if (allGuns == null)
+            {
+                allGuns = Resources.FindObjectsOfTypeAll<Gun>().Where(g => g != null && g.info != null).ToArray();
+                Log.LogInfo("[Guns] cañones del juego: " + string.Join(", ", allGuns.Select(g => g.info.weaponName).Distinct().OrderBy(x => x)));
+            }
+            return allGuns.FirstOrDefault(g => g.info.weaponName.IndexOf(namePart, StringComparison.OrdinalIgnoreCase) >= 0 && g.GetComponentsInParent<Transform>(true).All(t => t != holder.transform));
+        }
+        static void CopyGunSound(GameObject dstPrefab, string donorName, string who)
+        {
+            var src = FindGun(donorName);
+            if (src == null) { Log.LogWarning($"[{who}] no encuentro el cañón '{donorName}' para el sonido."); return; }
+            var srcSources = AccessTools.Field(typeof(Gun), "sources")?.GetValue(src) as AudioSource[];
+            foreach (var g in dstPrefab.GetComponentsInChildren<Gun>(true))
+            {
+                foreach (var f in gunSoundFields) { var fi = AccessTools.Field(typeof(Gun), f); if (fi != null) fi.SetValue(g, fi.GetValue(src)); }
+                var dst = AccessTools.Field(typeof(Gun), "sources")?.GetValue(g) as AudioSource[];
+                var a = srcSources?.FirstOrDefault(x => x != null);
+                if (a != null && dst != null)
+                    foreach (var d in dst.Where(x => x != null))
+                    {
+                        d.volume = a.volume; d.minDistance = a.minDistance; d.maxDistance = a.maxDistance; d.rolloffMode = a.rolloffMode;
+                        d.spatialBlend = a.spatialBlend; d.dopplerLevel = a.dopplerLevel; d.spread = a.spread; d.priority = a.priority;
+                        if (a.outputAudioMixerGroup != null) d.outputAudioMixerGroup = a.outputAudioMixerGroup;
+                        if (a.rolloffMode == AudioRolloffMode.Custom) d.SetCustomCurve(AudioSourceCurveType.CustomRolloff, a.GetCustomCurve(AudioSourceCurveType.CustomRolloff));
+                    }
+            }
+            Log.LogInfo($"[{who}] sonido de '{src.info.weaponName}'.");
+        }
+
+        WeaponMount CloneGun(WeaponMount src, string key, string shortName, string longName, int rounds)
+        {
+            var info = Instantiate(src.info); info.name = "WI_" + key; info.weaponName = longName; info.shortName = shortName;
+            var m = Instantiate(src); m.name = m.jsonKey = key; m.info = info; m.mountName = $"{longName} ({rounds} rounds)";
+            m.prefab = Instantiate(src.prefab, holder.transform); m.prefab.name = key + "_prefab";
+            Remap(m.prefab, new Dictionary<UnityEngine.Object, UnityEngine.Object> { { src.info, info } });
+            foreach (var g in m.prefab.GetComponentsInChildren<Gun>(true)) { gMagCap.SetValue(g, rounds); gMags.SetValue(g, 0); }
+            m.ammo = rounds;
+            added.Add(m);
+            return m;
+        }
+
+        void BuildGuns(Encyclopedia enc)
+        {
+            var pod = enc.weaponMounts.FirstOrDefault(x => x != null && x.jsonKey == B("Guns", "PodFrom", "gunpod_20mm", "Gun pod cloned for the new guns (container and hardpoints).").Value);
+            var hmg = enc.weaponMounts.FirstOrDefault(x => x != null && x.jsonKey == "Gunpod12.7mm") ?? enc.weaponMounts.FirstOrDefault(x => x?.info != null && x.info.gun && x.info.weaponName.Contains("12.7"));
+            if (pod == null || pod.prefab == null || pod.prefab.GetComponentInChildren<Gun>(true) == null || hmg == null) { Log.LogWarning("[Guns] falta el contenedor de 20 mm o la ametralladora de 12,7 mm."); return; }
+            var p = pod.info; var q = hmg.info;
+            Log.LogInfo($"[Guns] referencia 20mm: v0 {p.muzzleVelocity:0}, perforación {p.pierceDamage}, explosión {p.blastDamage}, masa/disparo {p.massPerRound}, arrastre {p.dragCoef}, grav {p.gravMult}; 12,7mm: v0 {q.muzzleVelocity:0}, perforación {q.pierceDamage}, explosión {q.blastDamage}, masa {q.massPerRound}, arrastre {q.dragCoef}.");
+
+            if (B("Repeater", "Enabled", true, "GAU-15X Repeater: 12.7 mm, 10000 rpm gun pod firing half-second bursts.").Value)
+            {
+                int rounds = B("Repeater", "Rounds", 2500, "Rounds per pod.").Value;
+                var r = CloneGun(pod, "NA_GAU15X", "GAU-15X", "GAU-15X Repeater", rounds);
+                var ri = r.info;
+                ri.muzzleVelocity = q.muzzleVelocity; ri.dragCoef = q.dragCoef; ri.gravMult = q.gravMult; ri.massPerRound = q.massPerRound;
+                ri.pierceDamage = q.pierceDamage * B("Repeater", "DamageVs12_7", 1f, "Damage per round relative to the game's 12.7 mm machine gun.").Value;
+                ri.blastDamage = 0f; ri.armorTierEffectiveness = q.armorTierEffectiveness;
+                float rpm = B("Repeater", "RoundsPerMinute", 10000f, "Rate of fire.").Value;
+                ri.fireInterval = 60f / rpm; ri.costPerRound = q.costPerRound;
+                ri.description = $"12.7 mm (.50 BMG) rotary gun pod, {rpm:0} rounds per minute in half-second bursts (~{rpm / 120f:0} rounds each), {rounds} rounds. Non-explosive kinetic ammunition.";
+                foreach (var g in r.prefab.GetComponentsInChildren<Gun>(true))
+                {
+                    gFireRate.SetValue(g, rpm);
+                    var lim = g.gameObject.AddComponent<TriggerLimiter>(); lim.burstSeconds = B("Repeater", "BurstSeconds", 0.5f, "Each trigger pull fires a burst this long.").Value;
+                }
+                r.mass = Mathf.Max(pod.mass - pod.ammo * p.massPerRound, r.emptyMass) + rounds * ri.massPerRound;
+                CopyGunSound(r.prefab, B("Repeater", "SoundFrom", "20mm Rotary Cannon", "Game gun whose sound it uses (part of its name).").Value, "Repeater");
+                int rn = OfferNextTo(enc, pod, r);
+                if (B("Guns", "AnyExternalHardpoint", true, "Offer the Repeater and Splinter on every external aircraft hardpoint, not only where the 20 mm pod goes.").Value) rn += OfferExternal(enc, r, false);
+                Log.LogInfo($"[Repeater] {r.mountName} ofrecido en {rn} anclajes (masa {r.mass:0} kg).");
+            }
+
+            if (B("Splinter", "Enabled", true, "SGAU-60 Splinter: semi-automatic 40 mm gun whose shells burst into 60 kinetic pellets.").Value)
+            {
+                int rounds = B("Splinter", "Rounds", 150, "Shells per pod.").Value;
+                var dartBase = FindMount(enc, "AGM-48");
+                if (dartBase == null) { Log.LogWarning("[Splinter] sin base para el proyectil (AGM-48)."); return; }
+                var shell = CloneWeapon(dartBase, "NA_SGAU60_SHELL", "Splinter shell", "SGAU-60 shell");
+                KillMotors(shell.missile); SetMass(shell, 0.9f); MakeKinetic(shell); shell.info.hideInDisplay = true; added.Add(shell.def);
+                foreach (var sk in shell.prefab.GetComponentsInChildren<MissileSeeker>(true)) sk.enabled = false;
+                Reskin(shell, Models.Dart40());
+
+                var sp = CloneGun(pod, "NA_SGAU60", "SGAU-60", "SGAU-60 Splinter", rounds);
+                var si = sp.info;
+                si.muzzleVelocity = B("Splinter", "ShellVelocityMs", 1400f, "Shell muzzle velocity.").Value;
+                si.dragCoef = p.dragCoef; si.gravMult = p.gravMult; si.massPerRound = 0.9f; si.blastDamage = 0f;
+                si.pierceDamage = q.pierceDamage * B("Splinter", "PelletDamageVs12_7", 0.5f, "Damage of each 8 mm pellet relative to a 12.7 mm round.").Value;
+                float rpm = B("Splinter", "MaxShotsPerMinute", 150f, "Fastest semi-automatic rate.").Value;
+                si.fireInterval = 60f / rpm;
+                var sh = shell.prefab.AddComponent<SplinterShell>();
+                sh.gunInfo = si;
+                sh.pellets = B("Splinter", "Pellets", 60, "Pellets per shell.").Value;
+                sh.burstBefore = B("Splinter", "BurstDistanceMeters", 100f, "Distance to the marked target at which the shell bursts.").Value;
+                sh.netRadius = B("Splinter", "NetRadiusMeters", 6f, "Radius of the spiral of pellets at the target.").Value;
+                sh.maxRange = B("Splinter", "MaxRangeMeters", 3000f, "With no target, the shell bursts after this distance.").Value;
+                si.description = $"Semi-automatic 40 mm gun pod, {rounds} shells. With a target selected, each shell bursts {sh.burstBefore:0} m before reaching it into {sh.pellets} kinetic 8 mm pellets in a spiral {sh.netRadius * 2f:0} m wide; with no target it bursts after {sh.maxRange / 1000f:0.#} km. One shot per trigger pull.";
+                foreach (var g in sp.prefab.GetComponentsInChildren<Gun>(true))
+                {
+                    gFireRate.SetValue(g, rpm); gGuided.SetValue(g, shell.def); gSpread?.SetValue(g, 0f);
+                    var lim = g.gameObject.AddComponent<TriggerLimiter>(); lim.shotsPerPull = 1;
+                }
+                sp.mass = Mathf.Max(pod.mass - pod.ammo * p.massPerRound, sp.emptyMass) + rounds * si.massPerRound;
+                CopyGunSound(sp.prefab, B("Splinter", "SoundFrom", "57mm", "Game gun whose sound it uses (part of its name).").Value, "Splinter");
+                int sn = OfferNextTo(enc, pod, sp);
+                if (B("Guns", "AnyExternalHardpoint", true, "").Value) sn += OfferExternal(enc, sp, false);
+                Log.LogInfo($"[Splinter] {sp.mountName} ofrecido en {sn} anclajes (masa {sp.mass:0} kg).");
+            }
+            var fdb = FindMount(enc, "AGM-48");
+            if (fdb != null) Safe("Sniper", () => BuildSniper(enc, pod, fdb));
+        }
+
+        void BuildSniper(Encyclopedia enc, WeaponMount pod, WeaponMount dartBase)
+        {
+            if (!B("Sniper", "Enabled", true, "GAUSL-20 Sniper: railgun pod on central external hardpoints firing 20 mm hypersonic flechettes.").Value) return;
+            int rounds = B("Sniper", "Rounds", 40, "Flechettes per pod.").Value;
+            var fl = CloneWeapon(dartBase, "NA_GAUSL20_FLECHETTE", "Sniper flechette", "GAUSL-20 flechette");
+            KillMotors(fl.missile); SetMass(fl, 2f); MakeKinetic(fl); fl.info.hideInDisplay = true; added.Add(fl.def);
+            foreach (var sk in fl.prefab.GetComponentsInChildren<MissileSeeker>(true)) sk.enabled = false;
+            Reskin(fl, Models.Flechette());
+
+            var sn = CloneGun(pod, "NA_GAUSL20", "GAUSL-20", "GAUSL-20 Sniper", rounds);
+            var si = sn.info;
+            float speed = B("Sniper", "MuzzleVelocityMs", 3200f, "Flechette speed relative to the aircraft (Mach 9 ≈ 3100 m/s).").Value;
+            si.muzzleVelocity = speed; si.dragCoef = 0f; si.gravMult = 0f; si.massPerRound = 2f; si.blastDamage = 0f; si.pierceDamage = 0f;
+            WideTargeting(enc, si, 20000f);
+            var ff = fl.prefab.AddComponent<SniperFlechette>();
+            ff.gunInfo = si; ff.speed = speed;
+            ff.range = B("Sniper", "MaxRangeMeters", 20000f, "Maximum range; past it the flechette is removed.").Value;
+            ff.sideDeg = B("Sniper", "GimbalDegrees", 5f, "Gimbal freedom left, right and down, degrees.").Value;
+            ff.upDeg = B("Sniper", "GimbalUpDegrees", 1.5f, "Gimbal freedom upwards (limited by the fuselage), degrees.").Value;
+            ff.correctionG = B("Sniper", "CorrectionG", 10f, "Small in-flight correction toward the updated intercept point, g (0 = none).").Value;
+            ff.rodKg = B("Sniper", "ImpactMassKg", 5f, "Mass that strikes the target (energy E=½mv²).").Value;
+            ff.hitRadius = B("Sniper", "HitDistanceMeters", 5f, "Passing this close to the target's centre counts as a hit.").Value;
+            float shotKJ = B("Sniper", "ShotEnergyKJ", 600f, "Energy per shot, kJ.").Value;
+            float capKJ = B("Sniper", "PodCapacitorKJ", 3000f, "Energy stored in the pod's own capacitor, kJ.").Value;
+            float drawKW = B("Sniper", "RechargeFromAircraftKW", 150f, "Power drawn from the aircraft's accumulator to recharge the pod, kW.").Value;
+            float ownKW = B("Sniper", "OwnGeneratorKW", 25f, "Recharge without an aircraft accumulator, kW.").Value;
+            si.fireInterval = 1f;
+            si.description = $"Railgun pod for central external hardpoints firing 20 mm tungsten flechettes at {speed:0} m/s, {rounds} rounds, {range(ff.range)} range. With a target selected, its narrow gimbal (±{ff.sideDeg:0}°, {ff.upDeg:0.#}° up) aims at the intercept point: fired inside that angle, the flechette meets the target. Each shot takes {shotKJ:0} kJ from its {capKJ:0} kJ capacitor, recharged from the aircraft's accumulator ({drawKW:0} kW). Any target type; one shot per trigger pull; recoil shakes the aircraft slightly.";
+            foreach (var g in sn.prefab.GetComponentsInChildren<Gun>(true))
+            {
+                gFireRate.SetValue(g, 60f); gGuided.SetValue(g, fl.def); gSpread?.SetValue(g, 0f);
+                var pd = g.gameObject.AddComponent<SniperPod>();
+                pd.shotKJ = shotKJ; pd.capKJ = capKJ; pd.drawKW = drawKW; pd.ownKW = ownKW; pd.speed = speed; pd.sideDeg = ff.sideDeg; pd.upDeg = ff.upDeg;
+                pd.recoilMs = B("Sniper", "RecoilMs", 0.4f, "Speed the aircraft loses per shot, m/s.").Value;
+                pd.shakeDegS = B("Sniper", "ShakeDegPerSecond", 2.5f, "Strength of the shake after each shot, deg/s.").Value;
+                var lim = g.gameObject.AddComponent<TriggerLimiter>(); lim.shotsPerPull = 1; lim.energy = pd;
+            }
+            Models.ReplaceMountModel(sn.prefab, Models.SniperPod());
+            CopyGunSound(sn.prefab, B("Sniper", "SoundFrom", "Railgun", "Game gun whose sound it uses (part of its name).").Value, "Sniper");
+            sn.mass = Mathf.Max(pod.mass - pod.ammo * pod.info.massPerRound, sn.emptyMass) + B("Sniper", "PodExtraMassKg", 250f, "Extra mass of the rails and capacitor, kg.").Value + rounds * si.massPerRound;
+            Log.LogInfo($"[Sniper] {sn.mountName} ofrecido en {OfferExternal(enc, sn, true)} anclajes centrales (masa {sn.mass:0} kg).");
+        }
+        static string range(float m) => $"{m / 1000f:0} km";
 
         // ---------------- KEW-AAM Saeta: dardo cinético aire-aire ----------------
         void BuildSaeta(Encyclopedia enc)
@@ -2062,6 +2262,58 @@ namespace NuclearArsenal
             var s = new ModelSpec { name = "Adapter" + size.x.ToString("0.00") };
             s.P("core", Dark, 0.3f).Plate(Vector3.zero, size.x, size.y, size.z);
             var go = Build(s, parent, baseMat); go.name = "NA_Adapter"; go.transform.localPosition = center;
+        }
+
+        // Sustituye el modelo visible de un montaje de cañón (contenedor) por uno propio, colgado del mismo punto.
+        internal static void ReplaceMountModel(GameObject prefab, ModelSpec spec)
+        {
+            if (!Plugin.ModelsOn) return;
+            var root = prefab.transform; Bounds? bb = null; Material mat = null;
+            foreach (var r in prefab.GetComponentsInChildren<MeshRenderer>(true))
+            {
+                var mf = r.GetComponent<MeshFilter>(); if (!r.enabled || mf == null || mf.sharedMesh == null) continue;
+                if (mat == null) mat = r.sharedMaterial;
+                var mb = mf.sharedMesh.bounds; var l2 = root.worldToLocalMatrix * r.transform.localToWorldMatrix;
+                for (int i = 0; i < 8; i++)
+                {
+                    var c = l2.MultiplyPoint3x4(mb.center + Vector3.Scale(mb.extents, new Vector3((i & 1) * 2 - 1, (i & 2) - 1, (i & 4) / 2 - 1)));
+                    if (bb == null) bb = new Bounds(c, Vector3.zero); else { var x = bb.Value; x.Encapsulate(c); bb = x; }
+                }
+                r.enabled = false;
+            }
+            if (bb == null || mat == null) return;
+            var sb = SpecBounds(spec);
+            var go = Build(spec, root, mat); go.name = "NA_Model";
+            go.transform.localPosition = new Vector3(bb.Value.center.x, bb.Value.max.y - sb.max.y, bb.Value.center.z - sb.center.z);
+            Plugin.Log.LogInfo($"[Modelos] {spec.name}: contenedor sustituido ({sb.size.z:0.0} m; original {bb.Value.size.z:0.0} m).");
+        }
+
+        // GAUSL-20 Sniper: contenedor aerodinámico con condensadores laterales y semitorreta frontal (grupo "gimbal").
+        internal static readonly Vector3 SniperPivot = new Vector3(0f, 0f, 1.45f), SniperTip = new Vector3(0f, 0f, 2.45f);
+        public static ModelSpec SniperPod()
+        {
+            var s = new ModelSpec { name = "SniperPod", length = 4.2f, trueSize = true };
+            s.P("core", Gun, 0.35f).Lathe(new[] { -1.75f, 0f, -1.7f, 0.1f, -1.4f, 0.2f, 1.1f, 0.21f, 1.35f, 0.17f });
+            s.P("core", Dark, 0.3f).Lathe(new[] { -1.8f, 0f, -1.8f, 0.08f, -1.75f, 0.1f });
+            foreach (float x in new[] { -1f, 1f })
+            {
+                s.P("core", Dark, 0.25f).Plate(new Vector3(x * 0.2f, -0.02f, -0.3f), 0.08f, 0.16f, 1.6f);               // condensadores laterales
+                for (int i = 0; i < 6; i++) s.P("core", Black, 0.4f).Plate(new Vector3(x * 0.245f, -0.02f, -0.95f + i * 0.26f), 0.01f, 0.14f, 0.05f);
+            }
+            s.P("core", Black, 0.3f).Plate(new Vector3(0f, 0.2f, -0.1f), 0.12f, 0.03f, 1.2f);                            // raíl de anclaje
+            var g = s.P("gimbal", Grey, 0.5f); g.LatheAt(SniperPivot, new[] { -0.15f, 0f, -0.1f, 0.13f, 0.06f, 0.14f, 0.15f, 0.05f });
+            s.P("gimbal", Black, 0.6f).LatheAt(SniperPivot, new[] { 0.1f, 0.045f, 0.9f, 0.04f, 1.0f, 0.03f });          // cañón de raíles
+            s.P("gimbal", Tungsten, 0.8f).LatheAt(SniperPivot, new[] { 0.95f, 0.032f, 1.0f, 0.032f });
+            return s;
+        }
+
+        // Flecha de tungsteno de 20 mm del Sniper.
+        public static ModelSpec Flechette()
+        {
+            var s = new ModelSpec { name = "Flechette", length = 0.9f };
+            s.P("core", Tungsten, 0.85f).Lathe(new[] { -0.45f, 0.008f, 0.3f, 0.01f, 0.45f, 0f });
+            Fins(s.P("core", Dark, 0.3f), 4, 45f, 0.008f, 0.02f, -0.45f, -0.3f, -0.45f, -0.4f, 0.002f);
+            return s;
         }
 
         // Célula común de los AVAACM: crucero furtivo de 6 m, sección hexagonal aplanada, cono, alas y colas negros,
@@ -3700,6 +3952,241 @@ namespace NuclearArsenal
                 if (m.timeSinceSpawn > 60f || v.magnitude < 250f) { done = true; Fx.Remove(m); return; }
             }
             vel = v; rb.velocity = v; rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero;
+        }
+    }
+
+    // Gatillo de los cañones del pack: ráfagas de duración fija (Repeater) o un disparo por pulsación (Splinter).
+    public class TriggerLimiter : MonoBehaviour
+    {
+        public float burstSeconds; public int shotsPerPull; public SniperPod energy;
+        float pullStart = -10f, lastPull = -10f; int shots, ammoBefore;
+        static readonly FieldInfo fTicks = AccessTools.Field(typeof(Gun), "ticksSinceTriggerPull");
+        static readonly Dictionary<Gun, TriggerLimiter> cache = new Dictionary<Gun, TriggerLimiter>();
+        static TriggerLimiter Of(Gun g)
+        {
+            if (!cache.TryGetValue(g, out var l)) { l = g.GetComponent<TriggerLimiter>(); cache[g] = l; }
+            return l;
+        }
+        bool Active => (burstSeconds <= 0f || Time.time - pullStart < burstSeconds) && (shotsPerPull <= 0 || shots < shotsPerPull) && (energy == null || energy.CanFire);
+
+        public static void FirePre(Gun __instance)
+        {
+            var l = Of(__instance); if (l == null) return;
+            if (Time.time - l.lastPull > 0.12f) { l.pullStart = Time.time; l.shots = 0; }   // nueva pulsación
+            l.lastPull = Time.time;
+        }
+        public static void FixedPre(Gun __instance)
+        {
+            var l = Of(__instance); if (l == null) return;
+            l.ammoBefore = __instance.ammo;
+            bool active = l.Active;
+            if (active && l.burstSeconds > 0f) fTicks.SetValue(__instance, 0);        // la ráfaga sigue aunque se suelte el gatillo
+            else if (!active) fTicks.SetValue(__instance, 2);                          // ráfaga o disparo ya hechos: espera a soltar
+        }
+        public static void FixedPost(Gun __instance)
+        {
+            var l = Of(__instance); if (l == null) return;
+            int d = Mathf.Max(0, l.ammoBefore - __instance.ammo);
+            l.shots += d; if (d > 0) l.energy?.OnShots(d);
+        }
+        void OnDestroy() { foreach (var k in cache.Where(kv => kv.Value == this).Select(kv => kv.Key).ToList()) cache.Remove(k); }
+    }
+
+    // Proyectil de 40 mm del Splinter: balística como la de las balas del juego (para que la mira acierte) y, a la distancia
+    // fijada del blanco, se abre en perdigones de 8 mm en espiral, simulados por el sistema de balas del juego.
+    public class SplinterShell : MonoBehaviour
+    {
+        public WeaponInfo gunInfo; public int pellets = 60; public float burstBefore = 100f, netRadius = 6f, maxRange = 3000f, hitRadius = 2.5f;
+        static readonly FieldInfo fBsInfo = AccessTools.Field(typeof(BulletSim), "weaponInfo");
+        Missile m; Vector3 vel; bool init, done; float flown;
+        void Awake()
+        {
+            m = GetComponent<Missile>(); if (m != null) Plugin.KillMotors(m);
+            foreach (var c in GetComponentsInChildren<Collider>(true)) c.enabled = false;
+        }
+        void FixedUpdate()
+        {
+            if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
+            float dt = Time.fixedDeltaTime;
+            if (!init) { init = true; vel = m.rb.velocity; Plugin.NeutralizeAero(m); }
+            // misma balística que BulletSim: gravedad × gravMult y arrastre |v|·v·drag/v0
+            vel.y -= 9.81f * dt * gunInfo.gravMult;
+            vel -= vel.magnitude * vel * (gunInfo.dragCoef * dt / Mathf.Max(gunInfo.muzzleVelocity, 1f));
+            bool tgt = m.targetID.TryGetUnit(out var t) && t != null && !t.disabled;
+            if (tgt && Fx.Hit(m, vel, t, hitRadius, dt)) { done = true; return; }
+            if (Fx.HitWorld(m, vel, dt)) { done = true; return; }
+            flown += vel.magnitude * dt;
+            if (tgt)
+            {
+                Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), vr = vel - (t.rb != null ? t.rb.velocity : Vector3.zero);
+                float closing = Vector3.Dot(rel, vr.normalized);
+                if (rel.magnitude <= burstBefore || (closing < 0f && rel.magnitude < burstBefore * 4f)) { Burst(t); return; }
+            }
+            if (flown > maxRange || m.timeSinceSpawn > 15f) { Burst(tgt ? t : null); return; }
+            m.rb.velocity = vel; if (vel.sqrMagnitude > 1f) { m.rb.rotation = Quaternion.LookRotation(vel); m.rb.angularVelocity = Vector3.zero; }
+        }
+
+        void Burst(Unit t)
+        {
+            done = true;
+            try
+            {
+                var owner = m.owner;
+                Gun gun = owner != null ? owner.GetComponentsInChildren<Gun>(true).FirstOrDefault(g => g.info == gunInfo) : null;
+                if (gun == null) { Plugin.Log.LogInfo("[Splinter] sin cañón de origen: el proyectil se pierde."); return; }
+                float s = vel.magnitude; Vector3 fwd = vel / Mathf.Max(s, 1f);
+                if (t != null)
+                {
+                    Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), tv = t.rb != null ? t.rb.velocity : Vector3.zero, aim = rel;
+                    for (int i = 0; i < 4; i++) aim = rel + tv * (aim.magnitude / Mathf.Max(s, 1f));
+                    fwd = aim.normalized;
+                }
+                float dist = t != null ? Mathf.Max((t.GlobalPosition() - m.GlobalPosition()).magnitude, 10f) : 300f;
+                Vector3 right = Vector3.Cross(Vector3.up, fwd).normalized; if (right.sqrMagnitude < 0.5f) right = transform.right;
+                Vector3 up = Vector3.Cross(fwd, right);
+                var bs = BulletSim.Create(owner, gun, null);
+                fBsInfo?.SetValue(bs, gunInfo);
+                var muzzle = new GameObject("SplinterMuzzle").transform; muzzle.position = transform.position;
+                for (int i = 0; i < pellets; i++)
+                {
+                    float r = netRadius * Mathf.Sqrt((i + 0.5f) / pellets), a = i * 137.508f * Mathf.Deg2Rad;   // espiral de girasol
+                    Vector3 dir = (fwd * dist + (right * Mathf.Cos(a) + up * Mathf.Sin(a)) * r).normalized;
+                    muzzle.rotation = Quaternion.LookRotation(dir);
+                    bs.AddBullet(muzzle, dir * (s - gunInfo.muzzleVelocity), 0f, 3f, i % 6 == 0, 0.5f, new Color(1f, 0.8f, 0.4f), 0f, t);
+                }
+                Destroy(muzzle.gameObject);
+                Plugin.Log.LogInfo($"[Splinter] abierto a {dist:0} m{(t != null ? " de " + t.unitName : "")}: {pellets} perdigones a {s:0} m/s.");
+            }
+            catch (Exception e) { Plugin.Log.LogWarning($"[Splinter] fallo al abrir: {e.Message}"); }
+            finally { Fx.Remove(m); }
+        }
+    }
+
+    // Contenedor del Sniper: condensador propio que se recarga del acumulador del avión, semitorreta que sigue el punto
+    // de intercepción dentro de su ángulo, retroceso y temblor leve al disparar.
+    public class SniperPod : MonoBehaviour
+    {
+        public float shotKJ = 600f, capKJ = 3000f, drawKW = 150f, ownKW = 25f, speed = 3200f, sideDeg = 5f, upDeg = 1.5f, recoilMs = 0.4f, shakeDegS = 2.5f;
+        static readonly FieldInfo fTarget = AccessTools.Field(typeof(Weapon), "currentTarget"), fMuzzles = AccessTools.Field(typeof(Gun), "muzzles");
+        float charge, shakeT; bool psLooked; Gun gun; PowerSupply ps; Transform model, gimbal; Vector3 lastW; int lastLog = -1;
+        internal bool CanFire => charge >= shotKJ;
+        void Start()
+        {
+            gun = GetComponent<Gun>(); charge = capKJ;
+            foreach (var t in GetComponentsInChildren<Transform>(true)) if (t.name == "NA_Model") { model = t; break; }
+            if (model != null)
+            {
+                foreach (Transform c in model) if (c.name == "gimbal") gimbal = c;
+                if (fMuzzles?.GetValue(gun) is Transform[] mz) foreach (var mzt in mz) if (mzt != null) mzt.position = model.TransformPoint(Models.SniperTip);
+            }
+        }
+        Rigidbody Rb => gun != null && gun.attachedUnit != null && gun.attachedUnit.LocalSim ? gun.attachedUnit.rb : null;
+        internal void OnShots(int n)
+        {
+            charge = Mathf.Max(0f, charge - n * shotKJ);
+            var rb = Rb; if (rb == null) return;
+            rb.AddForce(-transform.forward * recoilMs * n, ForceMode.VelocityChange);
+            shakeT = 0.45f;
+        }
+        void FixedUpdate()
+        {
+            if (gun == null) return;
+            float dt = Time.fixedDeltaTime;
+            if (charge < capKJ)
+            {
+                if (!psLooked) { psLooked = true; ps = gun.attachedUnit != null ? gun.attachedUnit.GetComponentInChildren<PowerSupply>() : null; }
+                float need = (capKJ - charge) / dt, got = 0f;
+                if (ps != null) got = ps.DrawPower(Mathf.Min(drawKW, need));
+                if (got < 0.01f) got = Mathf.Min(ownKW, need);
+                charge = Mathf.Min(capKJ, charge + got * dt);
+                int shotsReady = Mathf.FloorToInt(charge / shotKJ);
+                if (shotsReady != lastLog && shotsReady == 1) Plugin.Log.LogInfo($"[Sniper] condensador: {charge:0} kJ (1 disparo).");
+                lastLog = shotsReady;
+            }
+            var rb = Rb;
+            if (rb != null && (shakeT > 0f || lastW != Vector3.zero))
+            {
+                // temblor: velocidad angular aleatoria que se deshace en el paso siguiente (no acumula giro)
+                shakeT -= dt;
+                Vector3 w = shakeT > 0f ? UnityEngine.Random.onUnitSphere * (shakeDegS * Mathf.Deg2Rad * (shakeT / 0.45f)) : Vector3.zero;
+                rb.AddTorque(w - lastW, ForceMode.VelocityChange); lastW = w;
+            }
+        }
+        void Update()
+        {
+            if (gimbal == null || gun == null) return;
+            Vector3 want = Vector3.forward;
+            var t = fTarget?.GetValue(gun) as Unit;
+            if (t != null && !t.disabled && gun.attachedUnit != null)
+            {
+                Vector3 pw = model.TransformPoint(Models.SniperPivot);
+                Vector3 own = gun.attachedUnit.rb != null ? gun.attachedUnit.rb.velocity : Vector3.zero;
+                Vector3 dirW = SniperFlechette.InterceptDir(t.transform.position - pw, (t.rb != null ? t.rb.velocity : Vector3.zero) - own, speed);
+                want = SniperFlechette.Clamp(model.InverseTransformDirection(dirW), sideDeg, upDeg, out _);
+            }
+            var q = Quaternion.Slerp(gimbal.localRotation, Quaternion.LookRotation(want), Time.deltaTime * 6f);
+            gimbal.localRotation = q; gimbal.localPosition = Models.SniperPivot - q * Models.SniperPivot;
+        }
+    }
+
+    // Flecha de 20 mm del Sniper: sale hacia el punto de intercepción si cae dentro del ángulo de la semitorreta;
+    // vuelo recto hipersónico con una corrección pequeña, impacto por punto más cercano y alcance máximo.
+    public class SniperFlechette : MonoBehaviour
+    {
+        public WeaponInfo gunInfo; public float speed = 3200f, range = 20000f, sideDeg = 5f, upDeg = 1.5f, correctionG = 10f, rodKg = 5f, hitRadius = 5f;
+        Missile m; Vector3 vel; bool init, done, inCone; float flown;
+        void Awake()
+        {
+            m = GetComponent<Missile>(); if (m != null) Plugin.KillMotors(m);
+            foreach (var c in GetComponentsInChildren<Collider>(true)) c.enabled = false;
+        }
+        internal static Vector3 InterceptDir(Vector3 rel, Vector3 relVel, float s)
+        {
+            float a = Vector3.Dot(relVel, relVel) - s * s, b = 2f * Vector3.Dot(rel, relVel), c = Vector3.Dot(rel, rel), t = rel.magnitude / s;
+            if (Mathf.Abs(a) > 1e-3f) { float d = b * b - 4f * a * c; if (d >= 0f) { float sq = Mathf.Sqrt(d), t1 = (-b - sq) / (2f * a), t2 = (-b + sq) / (2f * a); t = t1 > 0f ? (t2 > 0f ? Mathf.Min(t1, t2) : t1) : t2; if (t <= 0f) t = rel.magnitude / s; } }
+            return (rel + relVel * t).normalized;
+        }
+        // Limita una dirección (en ejes del contenedor) al ángulo de la semitorreta.
+        internal static Vector3 Clamp(Vector3 d, float side, float up, out bool inside)
+        {
+            d.Normalize();
+            float yaw = Mathf.Atan2(d.x, d.z) * Mathf.Rad2Deg, pitch = Mathf.Atan2(d.y, new Vector2(d.x, d.z).magnitude) * Mathf.Rad2Deg;
+            float cy = Mathf.Clamp(yaw, -side, side), cp = Mathf.Clamp(pitch, -side, up);
+            inside = d.z > 0f && Mathf.Approximately(cy, yaw) && Mathf.Approximately(cp, pitch);
+            float ry = cy * Mathf.Deg2Rad, rp = cp * Mathf.Deg2Rad;
+            return new Vector3(Mathf.Sin(ry) * Mathf.Cos(rp), Mathf.Sin(rp), Mathf.Cos(ry) * Mathf.Cos(rp));
+        }
+        void FixedUpdate()
+        {
+            if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
+            float dt = Time.fixedDeltaTime; var rb = m.rb;
+            bool tgt = m.targetID.TryGetUnit(out var t) && t != null && !t.disabled;
+            if (!init)
+            {
+                init = true; Plugin.NeutralizeAero(m); rb.mass = rodKg;
+                var owner = m.owner; Vector3 own = owner != null && owner.rb != null ? owner.rb.velocity : Vector3.zero;
+                var gun = owner != null ? owner.GetComponentsInChildren<Gun>(true).FirstOrDefault(g => g.info == gunInfo) : null;
+                Transform frame = gun != null ? gun.transform : transform;
+                Vector3 fwd = frame.forward;
+                if (tgt)
+                {
+                    Vector3 dirW = InterceptDir(t.GlobalPosition() - m.GlobalPosition(), (t.rb != null ? t.rb.velocity : Vector3.zero) - own, speed);
+                    fwd = frame.TransformDirection(Clamp(frame.InverseTransformDirection(dirW), sideDeg, upDeg, out inCone));
+                }
+                vel = fwd * speed + own;
+                Plugin.Log.LogInfo($"[Sniper] disparo{(tgt ? $" a {t.unitName} ({(t.GlobalPosition() - m.GlobalPosition()).magnitude / 1000f:0.#} km, {(inCone ? "dentro" : "fuera")} del ángulo)" : " sin objetivo")}.");
+            }
+            if (tgt && Fx.Hit(m, vel, t, hitRadius, dt)) { done = true; return; }
+            if (Fx.HitWorld(m, vel, dt)) { done = true; return; }
+            if (m.GlobalPosition().y < -1f) { done = true; Fx.Remove(m); return; }
+            flown += vel.magnitude * dt;
+            if (flown > range) { done = true; Fx.Remove(m); return; }
+            if (tgt && inCone && correctionG > 0f)
+            {
+                Vector3 rel = t.GlobalPosition() - m.GlobalPosition();
+                vel = Fx.PN(vel, vel.magnitude, rel, t.rb != null ? t.rb.velocity : Vector3.zero, correctionG * 9.81f, 20f, dt);
+            }
+            rb.velocity = vel; if (vel.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(vel); rb.angularVelocity = Vector3.zero; }
         }
     }
 }
