@@ -8,6 +8,32 @@ Everything is built at runtime from the game's own weapons, so the pack is a sin
 
 ## Weapons
 
+### Weapons at a glance
+
+| Name | Designation | Class | Guidance | Range | Speed | Payload | Hardpoints | Based on |
+|---|---|---|---|---|---|---|---|---|
+| **GPO-N (1Mt)** | GPO-N (1Mt) | Strategic nuclear bomb | Free fall | Released as a bomb | — | 1 Mt | GPO-N (250kt) hardpoints | GPO-N (250kt) |
+| **Trident II** | UGM-133N | MIRV ballistic missile | Ballistic; RVs with radar altimeter | Piledriver's | — | 6 × 10 kt RVs, airburst 75 m above ground | Piledriver and large hardpoints; ground launcher | Piledriver TBM |
+| **Trident launcher** | MSV Ballistic Missile Launcher (Trident II MIRV) | Ground launcher vehicle | — | — | — | Trident II | Vehicle | MSV Ballistic Missile Launcher |
+| **Lanza** | KEW-AV | Kinetic anti-vehicle missile | AGM-68 optical plus own flight control | 30 km powered, then inertia | Mach 5.5 (1900 m/s) | 100 kg inert penetrator | AGM-68 hardpoints; x2 racks on external ones | AGM-68 |
+| **Martillo** | KEW-T | Two-stage kinetic bombardment | Ballistic plus own terminal guidance | Piledriver's (20 km minimum) | Mach 10+ (3430–4500 m/s) | 4 t tungsten rod | Piledriver and large hardpoints | Piledriver TBM |
+| **Spike** | MAGM-1010 | Air-to-ground submunition missile | AGM-68 optical; submissiles with own guidance | Up to 30 km intact; submissiles 10 km | AGM-68's; submissiles faster | 10 AGR-L Linchpin submissiles | AGM-68 hardpoints | AGM-68 and AGM-48 |
+| **HydraShock** | EKBM-130 | Quasi-ballistic, kinetic submunitions | Ballistic; darts with own guidance | Piledriver's; 3 km search | Darts Mach 6 | 30 inert 20 kg darts | Piledriver and large hardpoints | Piledriver TBM |
+| **Bomblet** | AGBM-115 | Quasi-ballistic, bomblets | Ballistic; gliding bomblets | Piledriver's; 2 km search | Gravity | 15 × 15 kg TNT bomblets | Piledriver and large hardpoints | Piledriver TBM |
+| **Porcupine** | AAGM-150 | Quasi-ballistic, mine projectiles | Ballistic; unguided projectiles | Piledriver's; 400 m pattern | Gravity | 50 × 50 kg TNT projectiles | Piledriver and large hardpoints | Piledriver TBM |
+| **Angel** | ECMCM-200 | Escort drone with anti-missile laser | Own: follows or orbits a friendly unit | ~2 min of fuel; 3 km laser | Mach 1 | Laser, 1338 kJ capacitor | GPO-N hardpoints | AGM-99 |
+| **Guardian** | ECMCM-300 | Escort decoy drone | Own: follows or orbits a friendly unit | ~2 min of fuel; 20 km jammer | Mach 1 | 120 flares, jammer and radar | GPO-N hardpoints | AGM-99 |
+| **Centinel** | RRCM-3 | Radar picket cruise missile | Own: straight or 30 km loiter, at 30 km altitude | 5 min flight; 150 km radar | 240 m/s (subsonic) | Air/surface radar with data link | AGM-99 and GPO-N hardpoints | AGM-99 |
+| **Dandelion** | HSAAM-S20 | Hypersonic dart air-to-air missile | Scythe radar plus own guidance | 60 km powered | Mach 5.5 | 20 × 40 mm darts | Tusko-B hardpoints | AAM-29 Scythe |
+| **Sickle** | AVAACM-2M29 | Air-to-air missile carrier (cruise missile) | Own: hunt, guard orbit, escort or weave search, at 30 km altitude; 100 km radar | 5 min at cruise; fires within ~80% of Scythe range | 400 km/h (subsonic jet) | 2 AAM-29 Scythe | Tusko-B and QBM large hardpoints; x2 racks on external ones | AGM-99 body, Tusko-B size |
+| **Sierra 2** | AVAACM-4S | Stealthy air-to-air missile carrier (cruise missile) | Like the Sickle at up to 10 km; attacks low and radar-silent; 60 km radar | 7 min at cruise; fires within ~60% of IRM-S2 range | 500 km/h cruise, 900 km/h intercept | 4 IRM-S2 + 30 kg charge | Tusko-B and QBM large hardpoints; x2 racks on external ones | AGM-99 body, Tusko-B size |
+| **Saeta** | KEW-AAM | Kinetic air-to-air missile | Scimitar seeker (data link, active radar) plus own flight control | 80% of Scimitar powered, then inertia | Mach 7 (2401 m/s) at 6 s | 25 kg inert tungsten nose | AAM-36 Scimitar hardpoints | AAM-36 Scimitar |
+| **Repeater** | GAU-15X | 12.7 mm rotary gun pod | Unguided, half-second bursts | As the 12.7 mm machine gun | 12.7 mm muzzle velocity; 10000 rpm | 2500 kinetic rounds | Any external aircraft hardpoint | 20 mm Autocannon pod and 12.7 mm round |
+| **Splinter** | SGAU-60 | Semi-automatic 40 mm gun pod, bursting shells | Unguided; burst fused by distance to the selected target | Bursts 100 m before the target; 3 km with no target | 1400 m/s; up to 150 shots/min | 150 shells, 60 × 8 mm pellets each | Any external aircraft hardpoint | 20 mm Autocannon pod |
+| **Sniper** | GAUSL-20 | Railgun pod with narrow gimbal | Gimbal aims at the intercept point (±5°, 1.5° up); small in-flight correction | 20 km | 3200 m/s (about Mach 9) | 40 × 20 mm tungsten flechettes; 600 kJ per shot | Central external hardpoints | 20 mm Autocannon pod (own model) |
+| **Mole 468** | AVMH-468 | Deployable missile container | AGM-68, cold launch, no line of sight needed | 15 km | 300 m/s | 4 AGM-68, one at a time | Cargo bays | Munitions Container |
+| **Mole 1524** | AVMH-1524 | Deployable missile container | Laser Kingpin, continuous line of sight | 6 km | 650 m/s | 15 AGR-24 Kingpin, 4 guided at once | Cargo bays | Munitions Container |
+
 ### Nuclear
 - **GPO-N (1Mt)**: a 1 megaton variant of the strategic GPO-N bomb. Uses the same hardpoints.
 - **UGM-133N Trident II (MIRV)**: ballistic missile whose bus releases **6 independent 10 kt reentry vehicles** during descent, spread over the target area. Each RV airbursts about **75 m above the ground** (radar altimeter). Ships with a ground launcher variant of the MSV Ballistic Missile Launcher.
