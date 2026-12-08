@@ -2,6 +2,8 @@
 
 A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.18.1).** Expect balance changes and bugs.
 
+📘 **Manual (PDF):** [docs/BlueDragonsPack-Manual.pdf](docs/BlueDragonsPack-Manual.pdf)
+
 Everything is built at runtime from the game's own weapons, so the pack is a single DLL and doesn't ship any game assets. The new 3D models are generated procedurally in code. All new weapons appear in the normal loadout screen on the aircraft, launchers and cargo bays listed below.
 
 ## Weapons
