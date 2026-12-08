@@ -1,6 +1,6 @@
 # BlueDragon's Pack
 
-A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.18.1).** Expect balance changes and bugs.
+A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.19.0, in testing).** Expect balance changes and bugs.
 
 📘 **Manual (PDF):** [docs/BlueDragonsPack-Manual.pdf](docs/BlueDragonsPack-Manual.pdf)
 
@@ -31,6 +31,7 @@ Everything is built at runtime from the game's own weapons, so the pack is a sin
 | **Repeater** | GAU-15X | 12.7 mm rotary gun pod | Unguided, half-second bursts | As the 12.7 mm machine gun | 12.7 mm muzzle velocity; 10000 rpm | 2500 kinetic rounds | Any external aircraft hardpoint | 20 mm Autocannon pod and 12.7 mm round |
 | **Splinter** | SGAU-60 | Semi-automatic 40 mm gun pod, bursting shells | Unguided; burst fused by distance to the selected target | Bursts 100 m before the target; 3 km with no target | 1400 m/s; up to 150 shots/min | 150 shells, 60 × 8 mm pellets each | Any external aircraft hardpoint | 20 mm Autocannon pod |
 | **Sniper** | GAUSL-20 | Railgun pod with narrow gimbal | Gimbal aims at the intercept point (±5°, 1.5° up); small in-flight correction | 20 km | 3200 m/s (about Mach 9) | 40 × 20 mm tungsten flechettes; 600 kJ per shot | Central external hardpoints | 20 mm Autocannon pod (own model) |
+| **HEL-L1** | HEL-L1 | High-energy laser pod | Fixed lens; beam reaches a selected target within 15° of the pod's axis, otherwise straight ahead | Full power to 5 km, fades out at 10 km | Speed of light | 1500 kW beam, 9000 kJ capacitor (about 6 s of fire); heats up | Central external hardpoints | 20 mm Autocannon pod (own model) |
 | **Mole 468** | AVMH-468 | Deployable missile container | AGM-68, cold launch, no line of sight needed | 15 km | 300 m/s | 4 AGM-68, one at a time | Cargo bays | Munitions Container |
 | **Mole 1524** | AVMH-1524 | Deployable missile container | Laser Kingpin, continuous line of sight | 6 km | 650 m/s | 15 AGR-24 Kingpin, 4 guided at once | Cargo bays | Munitions Container |
 
@@ -91,10 +92,11 @@ Both escort the launching aircraft, or any friendly unit you mark:
   - Out of missiles it **rams** an aircraft it can catch or, failing that, **dives at full speed** onto a ground target in reach (radars first) with its **30 kg charge**. Otherwise it loiters and self-destructs when out of fuel.
 
 ### Gun pods
-The Repeater and the Splinter use the container of the game's 20 mm Autocannon pod and fit **any external aircraft hardpoint**; the Sniper has its own pod for **central external hardpoints**. They use the sounds of the game's own guns: the 20 mm rotary cannon (Repeater), the 57 mm cannon (Splinter) and the Dynamo destroyer's 155 mm railgun (Sniper).
+The Repeater (six spinning barrels) and the Splinter (a single 40 mm barrel) have their own pods and fit **any external aircraft hardpoint**; the Sniper and the HEL-L1 have their own pods for **central external hardpoints**. They use the sounds of the game's own weapons: the 20 mm rotary cannon played 50% faster (Repeater), the 57 mm cannon (Splinter), the Dynamo destroyer's 155 mm railgun (Sniper) and the game's laser (HEL-L1).
 - **GAU-15X Repeater**: 12.7 mm (.50 BMG) rotary gun pod, **10000 rounds per minute**, **2500 rounds**. Each trigger pull fires a fixed **half-second burst** (~83 rounds), even if the trigger is released early. Kinetic, non-explosive rounds with the ballistics and damage of the game's 12.7 mm machine gun.
-- **SGAU-60 Splinter**: semi-automatic 40 mm gun pod, **150 shells at 1400 m/s**, one shot per trigger pull. With a target selected, each shell bursts **100 m before reaching it** (fused by the distance to the target) into **60 kinetic 8 mm pellets** in a 12 m spiral aimed at the target's predicted position. Normal bullet ballistics, so the HUD gun sight is valid; with no target it bursts after 3 km.
+- **SGAU-60 Splinter**: semi-automatic 40 mm gun pod, **150 shells at 1400 m/s**, one shot per trigger pull. With a target selected, each shell bursts **100 m before reaching it** (fused by the distance to the target) into **60 kinetic 8 mm pellets** at the shell's speed, in a 12 m spiral aimed at the target's predicted position. Normal bullet ballistics, so the HUD gun sight is valid; with no target it bursts after 3 km.
 - **GAUSL-20 Sniper**: railgun pod firing **40 tungsten 20 mm flechettes at 3200 m/s** (about Mach 9), out to **20 km**, one per trigger pull, at any type of target. With a target selected, its front semi-turret follows the **intercept point** within ±5° (1.5° up, where the fuselage is); fired inside that angle, the flechette meets the target (with a small correction of up to 10 g). Each shot takes **600 kJ** from the pod's 3000 kJ capacitor, recharged from the aircraft's accumulator at up to 150 kW (own 25 kW generator otherwise). Recoil slows the aircraft slightly and shakes it briefly without changing its heading.
+- **HEL-L1**: high-energy laser in an aerodynamic pod with a small hemispherical lens at the front and no moving parts. Hold the trigger: the beam goes to the selected target if it is within **15°** of the pod's axis, otherwise straight ahead, at full power up to **5 km** and fading out at 10 km. Kept **3 s on the same part** of a target it leaves that part badly damaged (red), and a little longer destroys it; armoured vehicles take about a third. A **9000 kJ capacitor** feeds **1500 kW** (about 6 s of fire) and recharges from the aircraft (150 kW). Firing **heats the pod** (20%/s, cools 4%/s): past 100% it damages the part of the aircraft it hangs from. The lens glows red as it heats, and the HUD warns at 75%, when overheating and when the capacitor is empty.
 
 ### Deployable launchers (cargo bays, like the Munitions Container)
 Both containers are air-dropped by parachute or unloaded from the ramp, and can be destroyed like any container.
