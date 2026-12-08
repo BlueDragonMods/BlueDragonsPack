@@ -1,6 +1,6 @@
 # BlueDragon's Pack
 
-A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.16.0; v0.18.1 in testing).** Expect balance changes and bugs.
+A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.18.1).** Expect balance changes and bugs.
 
 Everything is built at runtime from the game's own weapons, so the pack is a single DLL and doesn't ship any game assets. The new 3D models are generated procedurally in code. All new weapons appear in the normal loadout screen on the aircraft, launchers and cargo bays listed below.
 
@@ -62,7 +62,7 @@ Both escort the launching aircraft, or any friendly unit you mark:
   - After a kill it hunts the next aircraft the same way, or climbs back and orbits 20 km from the last target.
   - Out of missiles it **rams** an aircraft it can catch or, failing that, **dives at full speed** onto a ground target in reach (radars first) with its **30 kg charge**. Otherwise it loiters and self-destructs when out of fuel.
 
-### Gun pods — *v0.18.1, in testing*
+### Gun pods
 The Repeater and the Splinter use the container of the game's 20 mm Autocannon pod and fit **any external aircraft hardpoint**; the Sniper has its own pod for **central external hardpoints**. They use the sounds of the game's own guns: the 20 mm rotary cannon (Repeater), the 57 mm cannon (Splinter) and the Dynamo destroyer's 155 mm railgun (Sniper).
 - **GAU-15X Repeater**: 12.7 mm (.50 BMG) rotary gun pod, **10000 rounds per minute**, **2500 rounds**. Each trigger pull fires a fixed **half-second burst** (~83 rounds), even if the trigger is released early. Kinetic, non-explosive rounds with the ballistics and damage of the game's 12.7 mm machine gun.
 - **SGAU-60 Splinter**: semi-automatic 40 mm gun pod, **150 shells at 1400 m/s**, one shot per trigger pull. With a target selected, each shell bursts **100 m before reaching it** (fused by the distance to the target) into **60 kinetic 8 mm pellets** in a 12 m spiral aimed at the target's predicted position. Normal bullet ballistics, so the HUD gun sight is valid; with no target it bursts after 3 km.
