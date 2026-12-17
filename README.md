@@ -1,6 +1,6 @@
 # BlueDragon's Pack
 
-A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.19.1).** Expect balance changes and bugs.
+A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.20.1), for Nuclear Option 0.35** (it does not run on 0.34). Expect balance changes and bugs.
 
 📘 **Manual (PDF):** [docs/BlueDragonsPack-Manual.pdf](docs/BlueDragonsPack-Manual.pdf)
 
@@ -13,6 +13,7 @@ Everything is built at runtime from the game's own weapons, so the pack is a sin
 | Name | Designation | Class | Guidance | Range | Speed | Payload | Hardpoints | Based on |
 |---|---|---|---|---|---|---|---|---|
 | **GPO-N (1Mt)** | GPO-N (1Mt) | Strategic nuclear bomb | Free fall | Released as a bomb | — | 1 Mt | GPO-N (250kt) hardpoints | GPO-N (250kt) |
+| **GPO-N (5Mt)** | GPO-N (5Mt) | Strategic nuclear bomb | Free fall | Released as a bomb | — | 5 Mt | GPO-N (250kt) hardpoints | GPO-N (250kt) |
 | **Trident II** | UGM-133N | MIRV ballistic missile | Ballistic; RVs with radar altimeter | Piledriver's | — | 6 × 10 kt RVs, airburst 75 m above ground | Piledriver and large hardpoints; ground launcher | Piledriver TBM |
 | **Trident launcher** | MSV Ballistic Missile Launcher (Trident II MIRV) | Ground launcher vehicle | — | — | — | Trident II | Vehicle | MSV Ballistic Missile Launcher |
 | **Lanza** | KEW-AV | Kinetic anti-vehicle missile | AGM-68 optical plus own flight control | 30 km powered, then inertia | Mach 5.5 (1900 m/s) | 100 kg inert penetrator | AGM-68 hardpoints; x2 racks on external ones | AGM-68 |
@@ -36,7 +37,7 @@ Everything is built at runtime from the game's own weapons, so the pack is a sin
 | **Mole 1524** | AVMH-1524 | Deployable missile container | Laser Kingpin, continuous line of sight | 6 km | 650 m/s | 15 AGR-24 Kingpin, 4 guided at once | Cargo bays | Munitions Container |
 
 ### Nuclear
-- **GPO-N (1Mt)**: a 1 megaton variant of the strategic GPO-N bomb. Uses the same hardpoints.
+- **GPO-N (1Mt)** and **GPO-N (5Mt)**: 1 and 5 megaton variants of the strategic GPO-N bomb. Same hardpoints. The game draws every nuclear blast with the same effect, so the pack enlarges the variants' explosion by the cube root of the yield ratio (about 1.6× and 2.7×).
 - **UGM-133N Trident II (MIRV)**: ballistic missile whose bus releases **6 independent 10 kt reentry vehicles** during descent, spread over the target area. Each RV airbursts about **75 m above the ground** (radar altimeter). Ships with a ground launcher variant of the MSV Ballistic Missile Launcher.
 
 ### Kinetic (no explosive: damage = ½mv² on impact)
@@ -99,6 +100,8 @@ The Repeater (six spinning barrels) and the Splinter (a single 40 mm barrel) hav
 - **HEL-L1**: high-energy laser in an aerodynamic pod with a small hemispherical lens at the front and no moving parts. Hold the trigger: the beam goes to the selected target if it is within **15°** of the pod's axis, otherwise straight ahead, at full power up to **5 km** and fading out at 10 km. Kept **3 s on the same part** of a target it leaves that part badly damaged (red), and a little longer destroys it; armoured vehicles take about a third. A **9000 kJ capacitor** feeds **1500 kW** (about 6 s of fire) and recharges fully in **30 s** (aircraft accumulator plus the pod's own generator). Firing **heats the pod** (20%/s, cools 4%/s): past 100% it damages the part of the aircraft it hangs from. The lens glows red as it heats, and the HUD warns at 75%, when overheating and when the capacitor is empty.
 
 ### Deployable launchers (cargo bays, like the Munitions Container)
+> **Not available in Nuclear Option 0.35**, which no longer has the munitions container they are built from. They will come back in a later version.
+
 Both containers are air-dropped by parachute or unloaded from the ramp, and can be destroyed like any container.
 - **AVMH-468 Mole**: holds **4 AGM-68**. Cold-launches them one at a time at enemy ground vehicles within 15 km.
 - **AVMH-1524 Mole**: holds **15 AGR-24 Kingpin**. Guides up to **4 at once** and requires **continuous line of sight** from the container: a missile loses guidance if sight is lost.
