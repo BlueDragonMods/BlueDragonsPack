@@ -1,6 +1,6 @@
 # BlueDragon's Pack
 
-A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.20.1), for Nuclear Option 0.35** (it does not run on 0.34). Expect balance changes and bugs.
+A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.20.3), for Nuclear Option 0.35** (it does not run on 0.34). Expect balance changes and bugs.
 
 📘 **Manual (PDF):** [docs/BlueDragonsPack-Manual.pdf](docs/BlueDragonsPack-Manual.pdf)
 
@@ -33,8 +33,8 @@ Everything is built at runtime from the game's own weapons, so the pack is a sin
 | **Splinter** | SGAU-60 | Semi-automatic 40 mm gun pod, bursting shells | Unguided; burst fused by distance to the selected target | Bursts 100 m before the target; 3 km with no target | 1400 m/s; up to 150 shots/min | 150 shells, 60 × 8 mm pellets each | Any external aircraft hardpoint | 20 mm Autocannon pod |
 | **Sniper** | GAUSL-20 | Railgun pod with narrow gimbal | Gimbal aims at the intercept point (±5°, 1.5° up); small in-flight correction | 20 km | 3200 m/s (about Mach 9) | 40 × 20 mm tungsten flechettes; 600 kJ per shot | Central external hardpoints | 20 mm Autocannon pod (own model) |
 | **HEL-L1** | HEL-L1 | High-energy laser pod | Fixed lens; beam reaches a selected target within 15° of the pod's axis, otherwise straight ahead | Full power to 5 km, fades out at 10 km | Speed of light | 1500 kW beam, 9000 kJ capacitor (about 6 s of fire); heats up | Central external hardpoints | 20 mm Autocannon pod (own model) |
-| **Mole 468** | AVMH-468 | Deployable missile container | AGM-68, cold launch, no line of sight needed | 15 km | 300 m/s | 4 AGM-68, one at a time | Cargo bays | Munitions Container |
-| **Mole 1524** | AVMH-1524 | Deployable missile container | Laser Kingpin, continuous line of sight | 6 km | 650 m/s | 15 AGR-24 Kingpin, 4 guided at once | Cargo bays | Munitions Container |
+| **Mole 468** | AVMH-468 | Deployable missile container | AGM-68, cold launch, no line of sight needed | 15 km | 300 m/s | 4 AGM-68, one at a time | Cargo (cargo manager) | Munitions Container |
+| **Mole 1524** | AVMH-1524 | Deployable missile container | Laser Kingpin, continuous line of sight | 6 km | 650 m/s | 15 AGR-24 Kingpin, 4 guided at once | Cargo (cargo manager) | Munitions Container |
 
 ### Nuclear
 - **GPO-N (1Mt)** and **GPO-N (5Mt)**: 1 and 5 megaton variants of the strategic GPO-N bomb. Same hardpoints. The game draws every nuclear blast with the same effect, so the pack enlarges the variants' explosion by the cube root of the yield ratio (about 1.6× and 2.7×).
@@ -99,10 +99,8 @@ The Repeater (six spinning barrels) and the Splinter (a single 40 mm barrel) hav
 - **GAUSL-20 Sniper**: railgun pod firing **40 tungsten 20 mm flechettes at 3200 m/s** (about Mach 9), out to **20 km**, one per trigger pull, at any type of target. With a target selected, its front semi-turret follows the **intercept point** within ±5° (1.5° up, where the fuselage is); fired inside that angle, the flechette meets the target (with a small correction of up to 10 g). Each shot takes **600 kJ** from the pod's 3000 kJ capacitor, recharged from the aircraft's accumulator at up to 150 kW (own 25 kW generator otherwise). Recoil slows the aircraft slightly and shakes it briefly without changing its heading.
 - **HEL-L1**: high-energy laser in an aerodynamic pod with a small hemispherical lens at the front and no moving parts. Hold the trigger: the beam goes to the selected target if it is within **15°** of the pod's axis, otherwise straight ahead, at full power up to **5 km** and fading out at 10 km. Kept **3 s on the same part** of a target it leaves that part badly damaged (red), and a little longer destroys it; armoured vehicles take about a third. A **9000 kJ capacitor** feeds **1500 kW** (about 6 s of fire) and recharges fully in **30 s** (aircraft accumulator plus the pod's own generator). Firing **heats the pod** (20%/s, cools 4%/s): past 100% it damages the part of the aircraft it hangs from. The lens glows red as it heats, and the HUD warns at 75%, when overheating and when the capacitor is empty.
 
-### Deployable launchers (cargo bays, like the Munitions Container)
-> **Not available in Nuclear Option 0.35**, which no longer has the munitions container they are built from. They will come back in a later version.
-
-Both containers are air-dropped by parachute or unloaded from the ramp, and can be destroyed like any container.
+### Deployable launchers (cargo units, like the Munitions Container)
+Both are cargo units the size and weight of the game's Munitions Container. In a transport aircraft, open the **cargo manager** from the cargo bay hardpoint and add them to the load; they need no stock at the base. They are air-dropped by parachute or unloaded from the ramp, and can be destroyed like any container.
 - **AVMH-468 Mole**: holds **4 AGM-68**. Cold-launches them one at a time at enemy ground vehicles within 15 km.
 - **AVMH-1524 Mole**: holds **15 AGR-24 Kingpin**. Guides up to **4 at once** and requires **continuous line of sight** from the container: a missile loses guidance if sight is lost.
 
