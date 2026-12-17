@@ -11,13 +11,13 @@ using HarmonyLib;
 using Mirage;
 using UnityEngine;
 
-[assembly: System.Reflection.AssemblyVersion("0.19.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.19.1.0")]
+[assembly: System.Reflection.AssemblyVersion("0.20.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.20.1.0")]
 [assembly: System.Reflection.AssemblyTitle("BlueDragon's Pack")]
 
 namespace NuclearArsenal
 {
-    [BepInPlugin(GUID, "BlueDragon's Pack", "0.19.1")]
+    [BepInPlugin(GUID, "BlueDragon's Pack", "0.20.1")]
     public class Plugin : BaseUnityPlugin
     {
         public const string GUID = "bluedragon.nuclearoption.pack";
@@ -28,7 +28,9 @@ namespace NuclearArsenal
         internal const float J_PER_KG_TNT = 4.184e6f;
 
         ConfigEntry<bool> cDump;
-        ConfigEntry<string> cYieldVariants;
+        ConfigEntry<string> cYieldVariants; ConfigEntry<float> cNukeFxExp;
+        const string OldDefaultVariants = "GPO-N (250kt)|NA_GPON_1MT|GPO-N (1Mt)|GPO-N (1Mt)|1000|1.15";
+        const string DefaultVariants = OldDefaultVariants + ";GPO-N (250kt)|NA_GPON_5MT|GPO-N (5Mt)|GPO-N (5Mt)|5000|1.4";
         ConfigEntry<bool> cMirv;
         ConfigEntry<string> cMirvBase;
         ConfigEntry<int> cMirvCount;
@@ -75,8 +77,10 @@ namespace NuclearArsenal
             I = this; Log = Logger;
             cDump = Config.Bind("General", "Dump", false, "Debug: write BepInEx/BlueDragonsPack_dump.txt listing every weapon, aircraft and launcher.");
             cYieldVariants = Config.Bind("Nuclear", "Variants",
-                "GPO-N (250kt)|NA_GPON_1MT|GPO-N (1Mt)|GPO-N (1Mt)|1000|1.15",
-                "Variantes separadas por ';'. Formato: textoDelArmaBase|jsonKeyNueva|nombreCorto|nombreLargo|kilotones|multiplicadorMasa");
+                DefaultVariants,
+                "Variants separated by ';'. Format: baseWeaponText|newJsonKey|shortName|longName|kilotons|massMultiplier");
+            if (cYieldVariants.Value.Trim() == OldDefaultVariants) cYieldVariants.Value = DefaultVariants;   // añade la de 5 Mt a configuraciones antiguas
+            cNukeFxExp = Config.Bind("Nuclear", "EffectScaleExponent", 0.333f, "The explosion effect of a variant is scaled by (yield / base yield) ^ this. 0 = same size as the base bomb.");
             cMirv = Config.Bind("MIRV", "Enabled", true, "Crea el misil balístico MIRV.");
             cMirvBase = Config.Bind("MIRV", "BaseWeapon", "", "Texto del nombre del misil balístico base. Vacío = automático (el balístico más pesado).");
             cMirvCount = Config.Bind("MIRV", "Warheads", 6, "Número de cabezas.");
@@ -538,8 +542,31 @@ namespace NuclearArsenal
             SetMass(w, ((MissileDefinition)M(baseMount).definition).mass * mm);
             w.def.value *= Mathf.Max(1f, kt * 1e6f / Mathf.Max(baseYield, 1f)) * 0.25f;
             w.info.description = $"{baseMount.info.description}\n[BlueDragon's Pack] Yield: {kt:0.#} kt.";
+            float fxk = Mathf.Pow(Mathf.Max(kt * 1e6f / Mathf.Max(baseYield, 1f), 1f), cNukeFxExp.Value);
+            if (fxk > 1.01f) ScaleWarheadEffects(w.missile, fxk, p[1].Trim());
             Add(w);
             Log.LogInfo($"Variante {p[1]} de '{baseMount.info.weaponName}' ({baseYield / 1e6f:0.###} kt -> {kt} kt) ofrecida en {OfferNextTo(enc, baseMount, w.mount) + Family(enc, w)} anclajes.");
+        }
+
+        // El juego usa el mismo efecto visual para cualquier potencia: clona los efectos de la cabeza y los agranda.
+        static void ScaleWarheadEffects(Missile m, float k, string key)
+        {
+            var fw = AccessTools.Field(typeof(Missile), "warhead"); var wh = fw?.GetValue(m);
+            if (wh == null) { Log.LogWarning($"[Nuclear] {key}: sin cabeza que escalar."); return; }
+            int nFx = 0, nPs = 0, nVfx = 0, nLight = 0;
+            foreach (var f in wh.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Where(f => f.FieldType == typeof(GameObject)))
+            {
+                var go = f.GetValue(wh) as GameObject; if (go == null) continue;
+                var c = Instantiate(go, holder.transform); c.name = go.name + "_" + key;
+                c.transform.localScale = go.transform.localScale * k;
+                foreach (var ps in c.GetComponentsInChildren<ParticleSystem>(true)) { var mn = ps.main; mn.scalingMode = ParticleSystemScalingMode.Hierarchy; nPs++; }
+                foreach (var l in c.GetComponentsInChildren<Light>(true)) { l.range *= k; nLight++; }
+                foreach (var a in c.GetComponentsInChildren<AudioSource>(true)) a.maxDistance *= k;
+                foreach (var v in c.GetComponentsInChildren<Component>(true)) if (v != null && v.GetType().Name == "VisualEffect") nVfx++;
+                f.SetValue(wh, c); nFx++;
+            }
+            fw.SetValue(m, wh);
+            Log.LogInfo($"[Nuclear] {key}: {nFx} efectos de explosión agrandados x{k:0.##} ({nPs} partículas, {nLight} luces, {nVfx} VFX).");
         }
 
         // ---------------- MIRV ----------------
@@ -807,7 +834,17 @@ namespace NuclearArsenal
         {
             string ck = B("Mole", "ContainerMount", "MunitionsContainerx1", "Cargo mount cloned for the Mole containers.").Value;
             var mc = enc.weaponMounts.FirstOrDefault(x => x != null && x.jsonKey == ck);
-            if (mc == null) { Log.LogWarning($"[Mole] no existe el montaje {ck}."); return; }
+            if (mc == null)
+            {
+                // el juego puede renombrar el montaje entre versiones: buscar el contenedor de municiones por nombre
+                bool Has(string a, string b) => (a ?? "").IndexOf(b, StringComparison.OrdinalIgnoreCase) >= 0;
+                var cands = enc.weaponMounts.Where(x => x != null && (Has(x.jsonKey, "munition") || Has(x.mountName, "munition") || Has(x.jsonKey, "container") || Has(x.mountName, "container"))).ToList();
+                Log.LogInfo("[Mole] candidatos: " + string.Join(", ", cands.Select(x => $"{x.jsonKey} ({x.mountName})")));
+                mc = cands.FirstOrDefault(x => (Has(x.jsonKey, "munition") || Has(x.mountName, "munition")) && (Has(x.jsonKey, "x1") || !Has(x.jsonKey, "x2")))
+                    ?? cands.FirstOrDefault(x => Has(x.jsonKey, "munition") || Has(x.mountName, "munition"));
+                if (mc == null) { Log.LogWarning($"[Mole] no existe el montaje {ck} ni otro contenedor de municiones."); return; }
+                Log.LogInfo($"[Mole] {ck} no existe; uso {mc.jsonKey} ({mc.mountName}).");
+            }
             var refs = new HashSet<UnityEngine.Object>(); var seen = new HashSet<object>();
             CollectRefs(mc, refs, seen, 0);
             if (mc.info != null) CollectRefs(mc.info, refs, seen, 0);
@@ -1370,7 +1407,7 @@ namespace NuclearArsenal
             if (m == null) return;
             foreach (var f in aeroZero) { var fi = AccessTools.Field(typeof(Missile), f); if (fi != null && fi.FieldType == typeof(float)) fi.SetValue(m, 0f); }
             foreach (var f in new[] { "liftCurve", "dragCurve" }) AccessTools.Field(typeof(Missile), f)?.SetValue(m, AnimationCurve.Constant(0f, 100f, 0f));
-            if (m.rb != null) { m.rb.drag = 0f; m.rb.angularDrag = 0f; m.rb.useGravity = false; }
+            if (m.rb != null) { m.rb.linearDamping = 0f; m.rb.angularDamping = 0f; m.rb.useGravity = false; }
         }
 
         internal static void KillMotors(Missile m)
@@ -1585,9 +1622,9 @@ namespace NuclearArsenal
         public static void DetonatePre(Missile __instance, ref Vector3 normal)
         {
             if (__instance == null || __instance.disabled || !Is(__instance) || __instance.rb == null) return;
-            Vector3 v = __instance.rb.velocity;
+            Vector3 v = __instance.rb.linearVelocity;
             var tgt = __instance.targetID.TryGetUnit(out var u) ? u : null;
-            if (tgt != null && tgt.rb != null) v -= tgt.rb.velocity;
+            if (tgt != null && tgt.rb != null) v -= tgt.rb.linearVelocity;
             float e = 0.5f * __instance.rb.mass * v.sqrMagnitude * Plugin.KineticEnergyMult;
             float tnt = e / Plugin.J_PER_KG_TNT;
             var n = normal.sqrMagnitude > 1e-8f ? normal.normalized : -v.normalized;
@@ -1620,7 +1657,7 @@ namespace NuclearArsenal
             if (released || m == null || m.disabled || !m.IsServer || m.rb == null || m.timeSinceSpawn < 5f) return;
             float y = m.GlobalPosition().y;
             if (y > apogee) apogee = y;
-            if (m.rb.velocity.y >= 0f) return;
+            if (m.rb.linearVelocity.y >= 0f) return;
             var guid = GetComponentInChildren<BallisticMissileGuidance>();
             if (guid == null) return;
             var aim = (GlobalPosition)Plugin.fKnownPos.GetValue(guid);
@@ -1632,15 +1669,15 @@ namespace NuclearArsenal
         void Release(GlobalPosition aim, float h)
         {
             released = true;
-            float vy = m.rb.velocity.y;
+            float vy = m.rb.linearVelocity.y;
             float tFall = (vy + Mathf.Sqrt(vy * vy + 2f * 9.81f * Mathf.Max(h, 1f))) / 9.81f; // caída balística sin rozamiento
             Vector3 toAim = aim - m.GlobalPosition(); toAim.y = 0f;
-            Vector3 busImpactOffset = m.rb.velocity * tFall; busImpactOffset.y = 0f; // dónde caería el bus
+            Vector3 busImpactOffset = m.rb.linearVelocity * tFall; busImpactOffset.y = 0f; // dónde caería el bus
             for (int i = 0; i < count; i++)
             {
                 Vector3 off = i == 0 ? Vector3.zero : Quaternion.Euler(0f, 360f * (i - 1) / Mathf.Max(1, count - 1), 0f) * Vector3.forward * spread;
                 Vector3 correction = (toAim + off - busImpactOffset) / Mathf.Max(tFall, 1f);
-                Vector3 vel = m.rb.velocity + correction;
+                Vector3 vel = m.rb.linearVelocity + correction;
                 Vector3 pos = transform.position + UnityEngine.Random.insideUnitSphere * 3f;
                 var rv = NetworkSceneSingleton<Spawner>.i.SpawnMissile(rvPrefab, pos, Quaternion.LookRotation(vel), vel, null, m);
                 if (rv != null) Plugin.RvAim[rv] = aim + off;
@@ -1723,7 +1760,7 @@ namespace NuclearArsenal
                 float a = 360f * i / count * Mathf.Deg2Rad;
                 Vector3 side = right * Mathf.Cos(a) + up * Mathf.Sin(a);
                 Vector3 pos = m.transform.position + side * 2f;
-                Vector3 vel = m.rb.velocity + side * 12f;
+                Vector3 vel = m.rb.linearVelocity + side * 12f;
                 Vector3 toT = t.GlobalPosition() - m.GlobalPosition();
                 Quaternion rot = Quaternion.RotateTowards(m.transform.rotation, Quaternion.LookRotation(toT), 45f);
                 var s = NetworkSceneSingleton<Spawner>.i.SpawnMissile(subPrefab, pos, rot, rot * Vector3.forward * vel.magnitude, t, owner);
@@ -1774,7 +1811,7 @@ namespace NuclearArsenal
             if (Alive(target))
             {
                 lost = -1f;
-                if (m.timeSinceSpawn > 0.3f && m.rb != null) Fx.Steer(m, target, turnDeg, Mathf.Max(m.rb.velocity.magnitude, 150f));
+                if (m.timeSinceSpawn > 0.3f && m.rb != null) Fx.Steer(m, target, turnDeg, Mathf.Max(m.rb.linearVelocity.magnitude, 150f));
                 return;
             }
             if (target != null) { salvo.Assign(target, -1); target = null; }
@@ -1830,14 +1867,14 @@ namespace NuclearArsenal
         // Guiado propio: alinea velocidad y morro (sin ángulo de ataque) y gira hacia el punto de intercepción.
         public static void Steer(Missile m, Unit t, float turnDeg, float speed)
         {
-            var rb = m.rb; Vector3 v = rb.velocity; float s = v.magnitude;
+            var rb = m.rb; Vector3 v = rb.linearVelocity; float s = v.magnitude;
             if (s < 1f) return;
             Vector3 rel = t.GlobalPosition() - m.GlobalPosition();
-            Vector3 tv = t.rb != null ? t.rb.velocity : Vector3.zero;
+            Vector3 tv = t.rb != null ? t.rb.linearVelocity : Vector3.zero;
             float tgo = rel.magnitude / Mathf.Max(speed, 50f);
             Vector3 aim = rel + tv * tgo;
             Vector3 dir = Vector3.RotateTowards(v / s, aim.normalized, turnDeg * Mathf.Deg2Rad * Time.fixedDeltaTime, 0f);
-            rb.velocity = dir * speed;
+            rb.linearVelocity = dir * speed;
             rb.rotation = Quaternion.LookRotation(dir); rb.angularVelocity = Vector3.zero;
         }
 
@@ -1862,10 +1899,10 @@ namespace NuclearArsenal
         public static bool Hit(Missile m, Vector3 v, Unit t, float radius, float dt)
         {
             if (t == null || t.disabled) return false;
-            Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), vr = v - (t.rb != null ? t.rb.velocity : Vector3.zero);
+            Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), vr = v - (t.rb != null ? t.rb.linearVelocity : Vector3.zero);
             float tc = Mathf.Clamp(Vector3.Dot(rel, vr) / Mathf.Max(vr.sqrMagnitude, 1f), 0f, dt);
             if ((rel - vr * tc).magnitude > radius) return false;
-            m.transform.position += v * tc; m.rb.position = m.transform.position; m.rb.velocity = v;
+            m.transform.position += v * tc; m.rb.position = m.transform.position; m.rb.linearVelocity = v;
             Plugin.Log.LogInfo($"[{m.name}] impacto contra {t.unitName} a {vr.magnitude:0} m/s relativos (paso a {(rel - vr * tc).magnitude:0.#} m).");
             Detonate(m, -vr.normalized);
             return true;
@@ -1876,7 +1913,7 @@ namespace NuclearArsenal
         {
             if (!Physics.Raycast(m.transform.position, v, out var hit, v.magnitude * dt, ~0, QueryTriggerInteraction.Ignore)) return false;
             if (hit.collider.GetComponentInParent<Missile>() == m) return false;
-            m.transform.position = hit.point; m.rb.position = hit.point; m.rb.velocity = v;
+            m.transform.position = hit.point; m.rb.position = hit.point; m.rb.linearVelocity = v;
             Detonate(m, hit.normal);
             return true;
         }
@@ -1899,12 +1936,12 @@ namespace NuclearArsenal
         void FixedUpdate()
         {
             if (done || m == null || m.disabled || !m.IsServer || m.rb == null || m.timeSinceSpawn < 1f) return;
-            float vy = m.rb.velocity.y;
+            float vy = m.rb.linearVelocity.y;
             if (vy >= 0f || m.GlobalPosition().y > 30000f) return;
             float agl = Fx.Agl(m);
             if (agl > height - vy * Time.fixedDeltaTime * 1.5f) return; // anticipa un paso para no saltarse la franja
             done = true;
-            Plugin.Log.LogInfo($"[MIRV] RV detonado a {agl:0} m AGL, v={m.rb.velocity.magnitude:0} m/s.");
+            Plugin.Log.LogInfo($"[MIRV] RV detonado a {agl:0} m AGL, v={m.rb.linearVelocity.magnitude:0} m/s.");
             Fx.Detonate(m, Vector3.up);
         }
     }
@@ -1924,7 +1961,7 @@ namespace NuclearArsenal
             float dt = Time.fixedDeltaTime; var rb = m.rb;
             if (!init)
             {
-                init = true; vel = rb.velocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f;
+                init = true; vel = rb.linearVelocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f;
                 Plugin.NeutralizeAero(m); rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
             }
             Vector3 v = vel; float s = v.magnitude;
@@ -1949,12 +1986,12 @@ namespace NuclearArsenal
                 float ns = Mathf.Min(s + accel * dt, vmax);
                 if (tgt)
                 {
-                    Vector3 rel = t.GlobalPosition() - p, tv = t.rb != null ? t.rb.velocity : Vector3.zero;
+                    Vector3 rel = t.GlobalPosition() - p, tv = t.rb != null ? t.rb.linearVelocity : Vector3.zero;
                     v = Fx.PN(v, ns, rel, tv, (rel.magnitude < terminalRange ? terminalG : maxG) * 9.81f, turnDeg, dt);
                 }
                 else v = v / Mathf.Max(s, 1f) * ns;
             }
-            vel = v; rb.velocity = v;
+            vel = v; rb.linearVelocity = v;
             if (v.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero; }
         }
     }
@@ -1977,8 +2014,8 @@ namespace NuclearArsenal
             if (st == null) return;
             st.SetParent(null, true);
             var rb = st.gameObject.AddComponent<Rigidbody>();
-            rb.mass = 1500f; rb.drag = 0.05f; rb.angularDrag = 0.05f;
-            rb.velocity = vel * 0.97f; rb.angularVelocity = UnityEngine.Random.insideUnitSphere * 0.4f;
+            rb.mass = 1500f; rb.linearDamping = 0.05f; rb.angularDamping = 0.05f;
+            rb.linearVelocity = vel * 0.97f; rb.angularVelocity = UnityEngine.Random.insideUnitSphere * 0.4f;
             Destroy(st.gameObject, 20f);
         }
     }
@@ -2001,7 +2038,7 @@ namespace NuclearArsenal
         {
             if (m == null || m.disabled || !m.IsServer || m.rb == null || m.timeSinceSpawn < 0.5f) return;
             float dt = Time.fixedDeltaTime;
-            var rb = m.rb; Vector3 v = rb.velocity;
+            var rb = m.rb; Vector3 v = rb.linearVelocity;
             GlobalPosition here = m.GlobalPosition();
             Vector3 to = Aim() - here; Vector3 toH = to; toH.y = 0f; float dh = toH.magnitude;
             Vector3 dirH = dh > 1f ? toH / dh : Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
@@ -2033,14 +2070,14 @@ namespace NuclearArsenal
                 if (reachedMin) s = Mathf.Max(s, vmin);
                 v = dir * Mathf.Min(s, vmax);
             }
-            rb.velocity = v;
+            rb.linearVelocity = v;
             if (v.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero; }
         }
 
         void Separate(GlobalPosition here)
         {
             Plugin.SetRuntimeMass(m, rodMass);
-            Plugin.Log.LogInfo($"[Martillo] separación de la etapa principal a {here.y / 1000f:0.#} km, v={m.rb.velocity.magnitude:0} m/s.");
+            Plugin.Log.LogInfo($"[Martillo] separación de la etapa principal a {here.y / 1000f:0.#} km, v={m.rb.linearVelocity.magnitude:0} m/s.");
         }
     }
 
@@ -2730,12 +2767,21 @@ namespace NuclearArsenal
         Missile m; Unit esc; float charge, dwell, need, glide, nextScan, lastLog; Missile lasing; LineRenderer beam;
         GlobalPosition lastEscPos; bool hasEsc;
         static readonly List<Unit> buf = new List<Unit>();
-        static readonly FieldInfo fSelfDes = AccessTools.Field(typeof(Missile), "selfDestructAtSpeed");
+        static readonly FieldInfo fSelfDes = typeof(Missile).GetField("selfDestructAtSpeed", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
         void Awake()
         {
             m = GetComponent<Missile>(); charge = cap;
-            if (m != null) { Plugin.KillMotors(m); if (fSelfDes != null && fSelfDes.FieldType == typeof(float)) fSelfDes.SetValue(m, 0f); }
+            if (m != null)
+            {
+                Plugin.KillMotors(m); if (fSelfDes != null && fSelfDes.FieldType == typeof(float)) fSelfDes.SetValue(m, 0f);
+                // desde 0.35 el umbral de autodestrucción por velocidad está en el buscador, no en el misil
+                foreach (var sk in GetComponentsInChildren<MissileSeeker>(true))
+                {
+                    var f = AccessTools.Field(sk.GetType(), "selfDestructAtSpeed");
+                    if (f != null && f.FieldType == typeof(float)) f.SetValue(sk, 0f);
+                }
+            }
         }
 
         Unit PickEscort()
@@ -2757,7 +2803,7 @@ namespace NuclearArsenal
 
         void Fly(float dt)
         {
-            var rb = m.rb; Vector3 v = rb.velocity; float s = v.magnitude;
+            var rb = m.rb; Vector3 v = rb.linearVelocity; float s = v.magnitude;
             if (m.timeSinceSpawn < 0.5f) return;
             if (fuel <= 0f)
             {
@@ -2774,7 +2820,7 @@ namespace NuclearArsenal
             else
             {
                 GlobalPosition ep = esc != null && !esc.disabled ? esc.GlobalPosition() : lastEscPos;
-                Vector3 ev = esc != null && !esc.disabled && esc.rb != null ? esc.rb.velocity : Vector3.zero;
+                Vector3 ev = esc != null && !esc.disabled && esc.rb != null ? esc.rb.linearVelocity : Vector3.zero;
                 float es = ev.magnitude;
                 bool air = esc is Aircraft || esc is Missile; // aviones, helicópteros y misiles; el resto, terrestre o naval
                 if (air && es >= 140f && es <= vmax * 1.05f)
@@ -2810,7 +2856,7 @@ namespace NuclearArsenal
                     if (dd < 40f && dd > 0.1f) vDes += away / dd * (40f - dd) * 2f;
                 }
             Vector3 nv = v + Vector3.ClampMagnitude(vDes - v, 90f * dt); // ~9 g de maniobra
-            rb.velocity = nv;
+            rb.linearVelocity = nv;
             if (nv.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(nv); rb.angularVelocity = Vector3.zero; }
             fuel -= dt * Mathf.Lerp(0.35f, 1f, nv.magnitude / vmax); // consumo ~ empuje
         }
@@ -2824,7 +2870,7 @@ namespace NuclearArsenal
             if (x.rb == null) return false;
             foreach (var p in new[] { here, hasEsc ? lastEscPos : here })
             {
-                Vector3 rel = p - x.GlobalPosition(); Vector3 vr = x.rb.velocity - (p.Equals(here) ? m.rb.velocity : (esc?.rb != null ? esc.rb.velocity : Vector3.zero));
+                Vector3 rel = p - x.GlobalPosition(); Vector3 vr = x.rb.linearVelocity - (p.Equals(here) ? m.rb.linearVelocity : (esc?.rb != null ? esc.rb.linearVelocity : Vector3.zero));
                 float tc = Vector3.Dot(rel, vr) / Mathf.Max(vr.sqrMagnitude, 1f);
                 if (tc > 0f && tc < 12f && (rel - vr * tc).magnitude < 80f) return true;
             }
@@ -2868,7 +2914,7 @@ namespace NuclearArsenal
         {
             var t = x.targetID.TryGetUnit(out var u) && u != null ? u : (Unit)m;
             float d = (t.GlobalPosition() - x.GlobalPosition()).magnitude;
-            return d / Mathf.Max(x.rb != null ? x.rb.velocity.magnitude : 300f, 50f);
+            return d / Mathf.Max(x.rb != null ? x.rb.linearVelocity.magnitude : 300f, 50f);
         }
 
         void Beam(Missile x)
@@ -2953,7 +2999,7 @@ namespace NuclearArsenal
         Vector3 AimDir()
         {
             Vector3 rel = target.GlobalPosition() + Vector3.up * 1f - m.GlobalPosition();
-            Vector3 tv = target.rb != null ? target.rb.velocity : Vector3.zero;
+            Vector3 tv = target.rb != null ? target.rb.linearVelocity : Vector3.zero;
             return (rel + tv * (rel.magnitude / Mathf.Max(vmax * 0.7f, 50f))).normalized;
         }
 
@@ -2967,30 +3013,30 @@ namespace NuclearArsenal
             {
                 case 0: // expulsión: sube por inercia hasta ~apex m
                     vel += Vector3.down * G * dt;
-                    rb.velocity = vel; rb.rotation = Quaternion.LookRotation(Vector3.up, transform.up); rb.angularVelocity = Vector3.zero;
+                    rb.linearVelocity = vel; rb.rotation = Quaternion.LookRotation(Vector3.up, transform.up); rb.angularVelocity = Vector3.zero;
                     if (vel.y <= 0.5f) { phase = 1; vel = Vector3.zero; }
                     return;
                 case 1: // en el ápice: se orienta hacia el blanco manteniendo la altura
                     if (target == null || target.disabled) { lost = true; phase = 2; return; }
                     var want = Quaternion.LookRotation(AimDir());
-                    rb.velocity = Vector3.down * 0.5f; rb.angularVelocity = Vector3.zero;
+                    rb.linearVelocity = Vector3.down * 0.5f; rb.angularVelocity = Vector3.zero;
                     rb.rotation = Quaternion.RotateTowards(rb.rotation, want, 270f * dt);
                     if (Quaternion.Angle(rb.rotation, want) < 3f)
                     {
-                        phase = 2; rb.velocity = rb.rotation * Vector3.forward * 30f;
+                        phase = 2; rb.linearVelocity = rb.rotation * Vector3.forward * 30f;
                         Plugin.Log.LogInfo($"[Mole] {m.name}: motor encendido a {p.y - y0:0} m sobre el contenedor.");
                     }
                     return;
             }
             // motor encendido
-            Vector3 v = rb.velocity; float s = v.magnitude;
+            Vector3 v = rb.linearVelocity; float s = v.magnitude;
             bool burning = flown < range * 1.2f;
             float ns = burning ? Mathf.Min(s + accel * dt, vmax) : s;
             if (!lost && (target == null || target.disabled)) lost = true;
             if (!lost && pod != null && (!pod || !pod.isActiveAndEnabled || !pod.Los(target)))
             { lost = true; Plugin.Log.LogInfo("[Mole] Kingpin sin línea de visión: pierde la guía."); }
             if (!lost) { Fx.Steer(m, target, turnDeg, ns); return; }
-            if (s > 1f) { rb.velocity = v / s * ns; rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero; }
+            if (s > 1f) { rb.linearVelocity = v / s * ns; rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero; }
         }
     }
 
@@ -3083,7 +3129,7 @@ namespace NuclearArsenal
         float Tti(Missile x, Unit t)
         {
             Vector3 rel = t.GlobalPosition() - x.GlobalPosition();
-            Vector3 vr = (x.rb != null ? x.rb.velocity : Vector3.zero) - (t.rb != null ? t.rb.velocity : Vector3.zero);
+            Vector3 vr = (x.rb != null ? x.rb.linearVelocity : Vector3.zero) - (t.rb != null ? t.rb.linearVelocity : Vector3.zero);
             float closing = Vector3.Dot(vr, rel.normalized);
             return closing > 1f ? rel.magnitude / closing : 999f;
         }
@@ -3099,7 +3145,7 @@ namespace NuclearArsenal
                     if (!rolled.Contains(x) || UnityEngine.Random.value < 0.15f)
                     {
                         rolled.Add(x);
-                        if (UnityEngine.Random.value < flareSeduce * (1f - Mathf.Clamp01(Fx.Get<float>(irs, "flareRejection"))))
+                        if (UnityEngine.Random.value < flareSeduce * (1f - Mathf.Clamp01(AccessTools.Field(irs.GetType(), "flareRejectionCurrent") != null ? Fx.Get<float>(irs, "flareRejectionCurrent") : Fx.Get<float>(irs, "flareRejection"))))
                         {
                             x.SetTarget(m); if (ir != null) Fx.Set(irs, "IRTarget", ir);
                             Plugin.Log.LogInfo($"[Guardian] {x.name} (IR) atraído por bengalas/firma. Bengalas: {flares}.");
@@ -3138,7 +3184,7 @@ namespace NuclearArsenal
                 {
                     var f = Instantiate(flarePrefab, transform.position, transform.rotation);
                     var fl = f.GetComponent<IRFlare>();
-                    Vector3 v = (m.rb != null ? m.rb.velocity : Vector3.zero) + UnityEngine.Random.insideUnitSphere * 15f + Vector3.down * 10f;
+                    Vector3 v = (m.rb != null ? m.rb.linearVelocity : Vector3.zero) + UnityEngine.Random.insideUnitSphere * 15f + Vector3.down * 10f;
                     if (fl != null && e != null) fl.LaunchFlare(e, transform, v);
                 }
                 catch (Exception ex) { Plugin.Log.LogWarning("[Guardian] bengala: " + ex.Message); flarePrefab = null; return; }
@@ -3147,7 +3193,7 @@ namespace NuclearArsenal
         bool CanIntercept(Missile x, Unit e)
         {
             if (drone == null || drone.FuelLeft <= 0f || x.rb == null) return false;
-            float tti = Tti(x, e); Vector3 p0 = x.GlobalPosition() - m.GlobalPosition(), vm = x.rb.velocity;
+            float tti = Tti(x, e); Vector3 p0 = x.GlobalPosition() - m.GlobalPosition(), vm = x.rb.linearVelocity;
             for (float t = 0.25f; t < tti * 0.95f; t += 0.25f)
                 if ((p0 + vm * t).magnitude <= (drone.vmax + 30f) * t * 0.85f) return true;
             return false;
@@ -3166,7 +3212,7 @@ namespace NuclearArsenal
                 Fx.Detonate(m, rel.normalized); intercepting = null; return;
             }
             // punto de intercepción: primera posición futura del misil alcanzable a velocidad máxima
-            Vector3 vm = x.rb.velocity; float best = -1f;
+            Vector3 vm = x.rb.linearVelocity; float best = -1f;
             for (float t = 0.1f; t < 20f; t += 0.1f) if ((rel + vm * t).magnitude <= (drone.vmax + 30f) * t) { best = t; break; }
             drone.intercept = m.GlobalPosition() + rel + vm * Mathf.Max(best, 0f);
             Counter(x, true);
@@ -3207,7 +3253,7 @@ namespace NuclearArsenal
         {
             if (m == null || m.disabled || !m.IsServer || m.rb == null) return;
             float dt = Time.fixedDeltaTime; t += dt;
-            var rb = m.rb; Vector3 v = rb.velocity;
+            var rb = m.rb; Vector3 v = rb.linearVelocity;
             if (t > endurance)
             {
                 glide += dt;
@@ -3236,7 +3282,7 @@ namespace NuclearArsenal
             float climb = Mathf.Clamp((alt - here.y) * 0.02f, -40f, 60f);
             Vector3 vDes = hdir * Mathf.Sqrt(Mathf.Max(speed * speed - climb * climb, 100f)) + Vector3.up * climb;
             Vector3 nv = v + Vector3.ClampMagnitude(vDes - v, 25f * dt);
-            rb.velocity = nv;
+            rb.linearVelocity = nv;
             if (nv.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(nv); rb.angularVelocity = Vector3.zero; }
         }
     }
@@ -3292,22 +3338,22 @@ namespace NuclearArsenal
             var p = m.GlobalPosition(); if (has) flown += (p - last).magnitude; last = p; has = true;
             if (m.timeSinceSpawn < 0.4f) return;
             var rb = m.rb;
-            if (!init) { init = true; vel = rb.velocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f; Plugin.NeutralizeAero(m); rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic; }
-            rb.velocity = vel; // la velocidad la lleva el mod, no la física del misil base
+            if (!init) { init = true; vel = rb.linearVelocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f; Plugin.NeutralizeAero(m); rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic; }
+            rb.linearVelocity = vel; // la velocidad la lleva el mod, no la física del misil base
             Vector3 v = vel; float s = v.magnitude, dt = Time.fixedDeltaTime;
             bool burning = flown < burnRange;
             bool hasT = m.targetID.TryGetUnit(out var t) && t != null && !t.disabled;
             float ns = burning ? Mathf.Min(s + accel * dt, hasT ? vmax : 600f) : s;
-            if (!hasT) { if (s > 1f) { vel = v / s * ns; rb.velocity = vel; rb.rotation = Quaternion.LookRotation(vel); rb.angularVelocity = Vector3.zero; } return; }
+            if (!hasT) { if (s > 1f) { vel = v / s * ns; rb.linearVelocity = vel; rb.rotation = Quaternion.LookRotation(vel); rb.angularVelocity = Vector3.zero; } return; }
             float d = (t.GlobalPosition() - p).magnitude;
             if (d <= splitAt) { done = true; Split(t, Mathf.Max(ns, 300f)); return; }
-            Fx.Steer(m, t, turnDeg, ns); vel = rb.velocity;
+            Fx.Steer(m, t, turnDeg, ns); vel = rb.linearVelocity;
         }
 
         void Split(Unit t, float speed)
         {
             // punto de intercepción con la velocidad de los dardos (iterativo)
-            Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), tv = t.rb != null ? t.rb.velocity : Vector3.zero, aim = rel;
+            Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), tv = t.rb != null ? t.rb.linearVelocity : Vector3.zero, aim = rel;
             for (int i = 0; i < 4; i++) aim = rel + tv * (aim.magnitude / speed);
             Vector3 fwd = aim.normalized, right = Vector3.Cross(Vector3.up, fwd).normalized; if (right.sqrMagnitude < 0.5f) right = transform.right;
             Vector3 up = Vector3.Cross(fwd, right);
@@ -3348,17 +3394,17 @@ namespace NuclearArsenal
         {
             if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
             float dt = Time.fixedDeltaTime;
-            if (!init) { init = true; if (m.rb.velocity.sqrMagnitude > 1f && launchVel.sqrMagnitude < 1f) launchVel = m.rb.velocity; vel = launchVel; Plugin.NeutralizeAero(m); }
+            if (!init) { init = true; if (m.rb.linearVelocity.sqrMagnitude > 1f && launchVel.sqrMagnitude < 1f) launchVel = m.rb.linearVelocity; vel = launchVel; Plugin.NeutralizeAero(m); }
             // impacto contra el blanco: punto más cercano del segmento de este paso en el sistema del blanco
             if (target != null && !target.disabled)
             {
                 Vector3 rel = target.GlobalPosition() - m.GlobalPosition();
-                Vector3 vr = vel - (target.rb != null ? target.rb.velocity : Vector3.zero);
+                Vector3 vr = vel - (target.rb != null ? target.rb.linearVelocity : Vector3.zero);
                 float tc = Mathf.Clamp(Vector3.Dot(rel, vr) / Mathf.Max(vr.sqrMagnitude, 1f), 0f, dt);
                 if ((rel - vr * tc).magnitude <= hitRadius)
                 {
                     done = true;
-                    m.transform.position += vel * tc; m.rb.position = m.transform.position; m.rb.velocity = vel;
+                    m.transform.position += vel * tc; m.rb.position = m.transform.position; m.rb.linearVelocity = vel;
                     Fx.Detonate(m, -vr.normalized);
                     return;
                 }
@@ -3367,12 +3413,12 @@ namespace NuclearArsenal
             if (Physics.Raycast(m.transform.position, vel, out var hit, vel.magnitude * dt, ~0, QueryTriggerInteraction.Ignore)
                 && hit.collider.GetComponentInParent<Missile>() != m)
             {
-                done = true; m.transform.position = hit.point; m.rb.position = hit.point; m.rb.velocity = vel;
+                done = true; m.transform.position = hit.point; m.rb.position = hit.point; m.rb.linearVelocity = vel;
                 Fx.Detonate(m, hit.normal); return;
             }
             vel += Physics.gravity * dt;
             vel -= vel * (0.002f * dt);  // rozamiento leve de un dardo de 40 mm
-            m.rb.velocity = vel;
+            m.rb.linearVelocity = vel;
             if (vel.sqrMagnitude > 1f) { m.rb.rotation = Quaternion.LookRotation(vel); m.rb.angularVelocity = Vector3.zero; }
             if (m.timeSinceSpawn > 8f || vel.magnitude < 50f) { done = true; Fx.Remove(m); }
         }
@@ -3402,7 +3448,7 @@ namespace NuclearArsenal
         void FixedUpdate()
         {
             if (done || m == null || m.disabled || !m.IsServer || m.rb == null || m.timeSinceSpawn < 0.5f) return;
-            float dt = Time.fixedDeltaTime; var rb = m.rb; Vector3 v = rb.velocity;
+            float dt = Time.fixedDeltaTime; var rb = m.rb; Vector3 v = rb.linearVelocity;
             GlobalPosition here = m.GlobalPosition(), aim = Aim();
             Vector3 toH = aim - here; toH.y = 0f; float dh = toH.magnitude;
             Vector3 dirH = dh > 1f ? toH / dh : Vector3.ProjectOnPlane(transform.forward, Vector3.up).normalized;
@@ -3428,7 +3474,7 @@ namespace NuclearArsenal
                 float t = hRel > 0f ? (v.y + Mathf.Sqrt(Mathf.Max(0f, v.y * v.y + 2f * G * hRel))) / G : 1f;
                 v += Vector3.ClampMagnitude(dirH * (dh / Mathf.Max(t, 1f)) - vH, 15f * dt);
             }
-            rb.velocity = v;
+            rb.linearVelocity = v;
             if (v.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero; }
         }
 
@@ -3447,7 +3493,7 @@ namespace NuclearArsenal
                 salvo.pool.AddRange(buf.Where(u => u != marked && Valid(u)).OrderBy(u => (u.GlobalPosition() - center).sqrMagnitude).Take(count));
             }
             Unit owner = m.owner != null ? m.owner : (Unit)m;
-            Vector3 v = m.rb.velocity;
+            Vector3 v = m.rb.linearVelocity;
             for (int i = 0; i < count; i++)
             {
                 Unit t = salvo.pool.Count > 0 ? salvo.pool[i % salvo.pool.Count] : null;
@@ -3497,14 +3543,14 @@ namespace NuclearArsenal
                 return;
             }
             if (m.disabled || m.rb == null || m.timeSinceSpawn < 0.3f) return;
-            var rb = m.rb; Vector3 v = rb.velocity; float s = v.magnitude;
+            var rb = m.rb; Vector3 v = rb.linearVelocity; float s = v.magnitude;
             if (mode == SubMode.Pattern)
             {
                 Vector3 rel = point - m.GlobalPosition();
                 if (s > 1f)
                 {
                     Vector3 dir = Vector3.RotateTowards(v / s, rel.normalized, turnDeg * Mathf.Deg2Rad * Time.fixedDeltaTime, 0f);
-                    rb.velocity = dir * s; rb.rotation = Quaternion.LookRotation(dir); rb.angularVelocity = Vector3.zero;
+                    rb.linearVelocity = dir * s; rb.rotation = Quaternion.LookRotation(dir); rb.angularVelocity = Vector3.zero;
                 }
                 return;
             }
@@ -3546,7 +3592,7 @@ namespace NuclearArsenal
             if (!mine)
             {
                 mine = true; mines++;
-                var rb = m.rb; if (rb != null) { rb.velocity = Vector3.zero; rb.angularVelocity = Vector3.zero; rb.isKinematic = true; }
+                var rb = m.rb; if (rb != null) { rb.linearVelocity = Vector3.zero; rb.angularVelocity = Vector3.zero; rb.isKinematic = true; }
                 m.enabled = false;
                 if (mines % 10 == 1) Plugin.Log.LogInfo($"[Porcupine] mina en el suelo ({mines} en total).");
             }
@@ -3627,7 +3673,7 @@ namespace NuclearArsenal
         {
             if (u == null || m == null) return;
             if (!tracks.TryGetValue(u, out var t)) tracks[u] = t = new Track();
-            t.pos = u.GlobalPosition(); t.vel = u.rb != null ? u.rb.velocity : Vector3.zero; t.time = Time.time;
+            t.pos = u.GlobalPosition(); t.vel = u.rb != null ? u.rb.linearVelocity : Vector3.zero; t.time = Time.time;
         }
 
         bool Hostile(Unit u) => u != null && !u.disabled && u != m && u.NetworkHQ != null && m.NetworkHQ != null && !ReferenceEquals(u.NetworkHQ, m.NetworkHQ);
@@ -3640,8 +3686,8 @@ namespace NuclearArsenal
             if (u == null) return false;
             tracks.TryGetValue(u, out var tr);
             if (tr != null && Time.time - tr.time < 3f) { v = tr.vel; p = tr.pos + tr.vel * (Time.time - tr.time); return true; }
-            if (FriendTracks(u)) { p = u.GlobalPosition(); v = u.rb != null ? u.rb.velocity : Vector3.zero; return true; }
-            if (u == marked && mark != Mark.None && tr == null) { p = u.GlobalPosition(); v = u.rb != null ? u.rb.velocity : Vector3.zero; return true; } // la marca del lanzador
+            if (FriendTracks(u)) { p = u.GlobalPosition(); v = u.rb != null ? u.rb.linearVelocity : Vector3.zero; return true; }
+            if (u == marked && mark != Mark.None && tr == null) { p = u.GlobalPosition(); v = u.rb != null ? u.rb.linearVelocity : Vector3.zero; return true; } // la marca del lanzador
             if (tr != null && Time.time - tr.time < 30f) { v = tr.vel; p = tr.pos + tr.vel * (Time.time - tr.time); return true; }
             return false;
         }
@@ -3679,7 +3725,7 @@ namespace NuclearArsenal
             Vector3 rel = tp - here; float d = rel.magnitude;
             if (d > launchRange) return false;
             Vector3 dir = (rel + tv * (d / 900f)).normalized;
-            float sp = Mathf.Max(m.rb.velocity.magnitude, 180f);
+            float sp = Mathf.Max(m.rb.linearVelocity.magnitude, 180f);
             if (doors == null) doors = GetComponent<BayDoors>();
             Unit owner = childFromLauncher && m.owner != null && !m.owner.disabled ? m.owner : (Unit)m;
             Missile c = null;
@@ -3698,7 +3744,7 @@ namespace NuclearArsenal
             float best = 0f;
             foreach (float k in new[] { 0f, 2f, 5f })
             {
-                Vector3 p = worldPos + new Vector3(m.rb.velocity.x, 0f, m.rb.velocity.z) * k;
+                Vector3 p = worldPos + new Vector3(m.rb.linearVelocity.x, 0f, m.rb.linearVelocity.z) * k;
                 if (Physics.Raycast(p + Vector3.up * 50f, Vector3.down, out var hit, 20000f, ~0, QueryTriggerInteraction.Ignore))
                 {
                     var hu = hit.collider.GetComponentInParent<Unit>(); if (hu == m) continue;
@@ -3712,7 +3758,7 @@ namespace NuclearArsenal
         {
             Vector3 r = to - here; r.y = 0f;
             if (r.sqrMagnitude > 1f) return r.normalized;
-            Vector3 f = m.rb.velocity; f.y = 0f; return f.sqrMagnitude > 1f ? f.normalized : Vector3.forward;
+            Vector3 f = m.rb.linearVelocity; f.y = 0f; return f.sqrMagnitude > 1f ? f.normalized : Vector3.forward;
         }
 
         Vector3 OrbitDir(GlobalPosition c, float R, GlobalPosition here)
@@ -3725,7 +3771,7 @@ namespace NuclearArsenal
 
         void Fly(Vector3 hdir, float altY, float speed, bool terrain, GlobalPosition here, float dt)
         {
-            var rb = m.rb; Vector3 v = rb.velocity;
+            var rb = m.rb; Vector3 v = rb.linearVelocity;
             float wantY = terrain ? TerrainY(here, transform.position) + lowAgl : altY;
             float err = wantY - here.y;
             // descenso limitado para nivelar sin pasarse: v = sqrt(2 a h), con a = 20 m/s²
@@ -3738,7 +3784,7 @@ namespace NuclearArsenal
             float hs = boosting ? speed : Mathf.Sqrt(Mathf.Max(speed * speed - climb * climb, 100f));
             Vector3 vDes = hdir * hs + Vector3.up * climb;
             Vector3 nv = v + Vector3.ClampMagnitude(vDes - v, (boosting ? 80f : gLimit) * dt);
-            rb.velocity = nv;
+            rb.linearVelocity = nv;
             if (nv.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(nv); rb.angularVelocity = Vector3.zero; }
             if (!boosting) fuel -= dt * Mathf.Pow(Mathf.Max(nv.magnitude / cruiseSpeed, 0.5f), 1.5f) * (here.y < 3000f ? 1.3f : 1f);
         }
@@ -3810,11 +3856,11 @@ namespace NuclearArsenal
             if (launchRange <= 0f)
             {
                 float r = 0f;
-                if (rangeRef != null) try { r = rangeRef.CalcRange(Mathf.Max(m.rb.velocity.magnitude, 150f), cruiseAlt, Mathf.Min(cruiseAlt, 8000f), 200000f, 0f, out _) * rangeFrac; } catch { }
+                if (rangeRef != null) try { r = rangeRef.CalcRange(Mathf.Max(m.rb.linearVelocity.magnitude, 150f), cruiseAlt, Mathf.Min(cruiseAlt, 8000f), 200000f, 0f, out _) * rangeFrac; } catch { }
                 launchRange = r > 1000f ? r : rangeFallback;
                 Log($"alcance de lanzamiento {launchRange / 1000f:0.#} km{(r > 1000f ? "" : " (valor por defecto)")}.");
             }
-            launchDir = m.rb.velocity; launchDir.y = 0f; if (launchDir.sqrMagnitude < 1f) { launchDir = transform.forward; launchDir.y = 0f; }
+            launchDir = m.rb.linearVelocity; launchDir.y = 0f; if (launchDir.sqrMagnitude < 1f) { launchDir = transform.forward; launchDir.y = 0f; }
             launchDir.Normalize();
             if (m.targetID.TryGetUnit(out var u) && u != null && u != m && !u.disabled)
             {
@@ -3832,7 +3878,7 @@ namespace NuclearArsenal
 
         Vector3 Escort(GlobalPosition here, ref float alt, ref float spd)
         {
-            GlobalPosition ep = marked.GlobalPosition(); Vector3 ev = marked.rb != null ? marked.rb.velocity : Vector3.zero;
+            GlobalPosition ep = marked.GlobalPosition(); Vector3 ev = marked.rb != null ? marked.rb.linearVelocity : Vector3.zero;
             Vector3 fw = ev; fw.y = 0f; fw = fw.sqrMagnitude > 1f ? fw.normalized : launchDir;
             Vector3 rt = Vector3.Cross(Vector3.up, fw);
             GlobalPosition slot = ep - fw * (escortDist * 0.7f) + rt * (escortDist * 0.7f);
@@ -3916,9 +3962,9 @@ namespace NuclearArsenal
         void Kamikaze(GlobalPosition here, float dt)
         {
             if (kami.disabled) { Log($"{kami.unitName} ya destruido."); kami = null; return; }
-            var rb = m.rb; Vector3 v = rb.velocity;
+            var rb = m.rb; Vector3 v = rb.linearVelocity;
             // impacto: punto más cercano de este paso en el sistema del blanco
-            Vector3 rel = kami.GlobalPosition() - here, vr = v - (kami.rb != null ? kami.rb.velocity : Vector3.zero);
+            Vector3 rel = kami.GlobalPosition() - here, vr = v - (kami.rb != null ? kami.rb.linearVelocity : Vector3.zero);
             float tc = Mathf.Clamp(Vector3.Dot(rel, vr) / Mathf.Max(vr.sqrMagnitude, 1f), 0f, dt * 2f);
             if ((rel - vr * tc).magnitude <= (kamiAir ? ramRadius : ramRadius + 6f)) { Log($"impacto contra {kami.unitName}."); Detonate(-vr.normalized); return; }
             if (!kamiAir && Physics.Raycast(transform.position, v, out var hit, v.magnitude * dt * 2f + 5f, ~0, QueryTriggerInteraction.Ignore) && hit.collider.GetComponentInParent<Unit>() != m)
@@ -3933,7 +3979,7 @@ namespace NuclearArsenal
         {
             if (warhead) { Log("sin combustible: autodestrucción."); Detonate(Vector3.up); return; }
             glide += dt; var rb = m.rb;
-            if (rb.velocity.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(rb.velocity); rb.angularVelocity = Vector3.zero; }
+            if (rb.linearVelocity.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(rb.linearVelocity); rb.angularVelocity = Vector3.zero; }
             if (glide > 3f) { Log("sin combustible."); done = true; Fx.Remove(m); }
         }
     }
@@ -4037,7 +4083,7 @@ namespace NuclearArsenal
             if (m.timeSinceSpawn < 0.15f) return;
             if (v0 < 0f)
             {
-                vel = rb.velocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f;
+                vel = rb.linearVelocity; if (vel.sqrMagnitude < 1f) vel = transform.forward * 50f;
                 v0 = vel.magnitude; rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
                 Plugin.NeutralizeAero(m); rb.mass = rodKg;
                 if (range <= 0f)
@@ -4064,7 +4110,7 @@ namespace NuclearArsenal
                 // punto de puntería del buscador del Scimitar (enlace de datos / radar activo); en la fase terminal,
                 // si el buscador sigue al blanco (no a un señuelo), la posición real del blanco
                 var ap = (GlobalPosition)fAim.GetValue(m); var tv = (Vector3)fTVel.GetValue(m);
-                Vector3 tr = t.GlobalPosition() - here; Vector3 ttv = t.rb != null ? t.rb.velocity : Vector3.zero;
+                Vector3 tr = t.GlobalPosition() - here; Vector3 ttv = t.rb != null ? t.rb.linearVelocity : Vector3.zero;
                 bool noAim = ap.x == 0f && ap.y == 0f && ap.z == 0f;
                 bool onTarget = noAim || (ap - t.GlobalPosition()).magnitude < trackTolerance;
                 bool terminal = tr.magnitude < terminalRange && onTarget;
@@ -4077,7 +4123,7 @@ namespace NuclearArsenal
                 v += Physics.gravity * dt; v -= v * (0.03f * dt);
                 if (m.timeSinceSpawn > 60f || v.magnitude < 250f) { done = true; Fx.Remove(m); return; }
             }
-            vel = v; rb.velocity = v; rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero;
+            vel = v; rb.linearVelocity = v; rb.rotation = Quaternion.LookRotation(v); rb.angularVelocity = Vector3.zero;
         }
     }
 
@@ -4147,7 +4193,7 @@ namespace NuclearArsenal
         {
             if (done || m == null || m.disabled || !m.IsServer || m.rb == null) return;
             float dt = Time.fixedDeltaTime;
-            if (!init) { init = true; vel = m.rb.velocity; Plugin.NeutralizeAero(m); }
+            if (!init) { init = true; vel = m.rb.linearVelocity; Plugin.NeutralizeAero(m); }
             // misma balística que BulletSim: gravedad × gravMult y arrastre |v|·v·drag/v0
             vel.y -= 9.81f * dt * gunInfo.gravMult;
             vel -= vel.magnitude * vel * (gunInfo.dragCoef * dt / Mathf.Max(gunInfo.muzzleVelocity, 1f));
@@ -4157,12 +4203,12 @@ namespace NuclearArsenal
             flown += vel.magnitude * dt;
             if (tgt)
             {
-                Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), vr = vel - (t.rb != null ? t.rb.velocity : Vector3.zero);
+                Vector3 rel = t.GlobalPosition() - m.GlobalPosition(), vr = vel - (t.rb != null ? t.rb.linearVelocity : Vector3.zero);
                 float closing = Vector3.Dot(rel, vr.normalized);
                 if (closing > 0f && rel.magnitude <= burstBefore) { Burst(t); return; }   // solo si el blanco está delante y se acerca
             }
             if (flown > maxRange || m.timeSinceSpawn > 15f) { Burst(tgt ? t : null); return; }
-            m.rb.velocity = vel; if (vel.sqrMagnitude > 1f) { m.rb.rotation = Quaternion.LookRotation(vel); m.rb.angularVelocity = Vector3.zero; }
+            m.rb.linearVelocity = vel; if (vel.sqrMagnitude > 1f) { m.rb.rotation = Quaternion.LookRotation(vel); m.rb.angularVelocity = Vector3.zero; }
         }
 
         void Burst(Unit t)
@@ -4424,8 +4470,8 @@ namespace NuclearArsenal
             if (t != null && !t.disabled && gun.attachedUnit != null)
             {
                 Vector3 pw = model.TransformPoint(Models.SniperPivot);
-                Vector3 own = gun.attachedUnit.rb != null ? gun.attachedUnit.rb.velocity : Vector3.zero;
-                Vector3 dirW = SniperFlechette.InterceptDir(t.transform.position - pw, (t.rb != null ? t.rb.velocity : Vector3.zero) - own, speed);
+                Vector3 own = gun.attachedUnit.rb != null ? gun.attachedUnit.rb.linearVelocity : Vector3.zero;
+                Vector3 dirW = SniperFlechette.InterceptDir(t.transform.position - pw, (t.rb != null ? t.rb.linearVelocity : Vector3.zero) - own, speed);
                 want = SniperFlechette.Clamp(model.InverseTransformDirection(dirW), sideDeg, upDeg, out _);
             }
             var q = Quaternion.Slerp(gimbal.localRotation, Quaternion.LookRotation(want), Time.deltaTime * 6f);
@@ -4468,13 +4514,13 @@ namespace NuclearArsenal
             if (!init)
             {
                 init = true; Plugin.NeutralizeAero(m); rb.mass = rodKg;
-                var owner = m.owner; Vector3 own = owner != null && owner.rb != null ? owner.rb.velocity : Vector3.zero;
+                var owner = m.owner; Vector3 own = owner != null && owner.rb != null ? owner.rb.linearVelocity : Vector3.zero;
                 var gun = TriggerLimiter.FindGun(owner, gunInfo);
                 Transform frame = gun != null ? gun.transform : transform;
                 Vector3 fwd = frame.forward;
                 if (tgt)
                 {
-                    Vector3 dirW = InterceptDir(t.GlobalPosition() - m.GlobalPosition(), (t.rb != null ? t.rb.velocity : Vector3.zero) - own, speed);
+                    Vector3 dirW = InterceptDir(t.GlobalPosition() - m.GlobalPosition(), (t.rb != null ? t.rb.linearVelocity : Vector3.zero) - own, speed);
                     fwd = frame.TransformDirection(Clamp(frame.InverseTransformDirection(dirW), sideDeg, upDeg, out inCone));
                 }
                 vel = fwd * speed + own;
@@ -4488,9 +4534,9 @@ namespace NuclearArsenal
             if (tgt && inCone && correctionG > 0f)
             {
                 Vector3 rel = t.GlobalPosition() - m.GlobalPosition();
-                vel = Fx.PN(vel, vel.magnitude, rel, t.rb != null ? t.rb.velocity : Vector3.zero, correctionG * 9.81f, 20f, dt);
+                vel = Fx.PN(vel, vel.magnitude, rel, t.rb != null ? t.rb.linearVelocity : Vector3.zero, correctionG * 9.81f, 20f, dt);
             }
-            rb.velocity = vel; if (vel.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(vel); rb.angularVelocity = Vector3.zero; }
+            rb.linearVelocity = vel; if (vel.sqrMagnitude > 1f) { rb.rotation = Quaternion.LookRotation(vel); rb.angularVelocity = Vector3.zero; }
         }
     }
 }
