@@ -11,13 +11,13 @@ using HarmonyLib;
 using Mirage;
 using UnityEngine;
 
-[assembly: System.Reflection.AssemblyVersion("0.20.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.20.1.0")]
+[assembly: System.Reflection.AssemblyVersion("0.20.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.20.4.0")]
 [assembly: System.Reflection.AssemblyTitle("BlueDragon's Pack")]
 
 namespace NuclearArsenal
 {
-    [BepInPlugin(GUID, "BlueDragon's Pack", "0.20.1")]
+    [BepInPlugin(GUID, "BlueDragon's Pack", "0.20.4")]
     public class Plugin : BaseUnityPlugin
     {
         public const string GUID = "bluedragon.nuclearoption.pack";
@@ -121,6 +121,12 @@ namespace NuclearArsenal
 
             var h = new Harmony(GUID);
             h.Patch(AccessTools.Method(typeof(Encyclopedia), "AfterLoad"), postfix: new HarmonyMethod(typeof(Plugin), nameof(AfterLoadPost)));
+            // 0.35: los buscadores destruyen un misil sin motor que se aleja del blanco o pierde altura; el lanzamiento en frío del Mole hace justo eso
+            foreach (var n in new[] { "MissedTarget", "LosingGround" })
+            {
+                var mt = AccessTools.Method(typeof(Missile), n);
+                if (mt != null && mt.ReturnType == typeof(bool)) h.Patch(mt, postfix: new HarmonyMethod(typeof(VlsGuide), nameof(VlsGuide.NotYetPost)));
+            }
             h.Patch(AccessTools.Method(typeof(Missile), "Detonate", new[] { typeof(Vector3), typeof(bool), typeof(bool) }),
                 prefix: new HarmonyMethod(typeof(Kinetics), nameof(Kinetics.DetonatePre)));
             var rpc = typeof(Missile).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
@@ -834,26 +840,21 @@ namespace NuclearArsenal
         {
             string ck = B("Mole", "ContainerMount", "MunitionsContainerx1", "Cargo mount cloned for the Mole containers.").Value;
             var mc = enc.weaponMounts.FirstOrDefault(x => x != null && x.jsonKey == ck);
+            UnitDefinition cdef = null;
             if (mc == null)
             {
-                // el juego puede renombrar el montaje entre versiones: buscar el contenedor de municiones por nombre
+                // Nuclear Option 0.35+: la carga ya no son montajes sino unidades que se meten en la bodega (UnitCargo).
+                string cu = B("Mole", "ContainerUnit", "MunitionsContainer1", "Cargo unit cloned for the Mole containers (Nuclear Option 0.35 and later).").Value;
                 bool Has(string a, string b) => (a ?? "").IndexOf(b, StringComparison.OrdinalIgnoreCase) >= 0;
-                var cands = enc.weaponMounts.Where(x => x != null && (Has(x.jsonKey, "munition") || Has(x.mountName, "munition") || Has(x.jsonKey, "container") || Has(x.mountName, "container"))).ToList();
-                Log.LogInfo("[Mole] candidatos: " + string.Join(", ", cands.Select(x => $"{x.jsonKey} ({x.mountName})")));
-                mc = cands.FirstOrDefault(x => (Has(x.jsonKey, "munition") || Has(x.mountName, "munition")) && (Has(x.jsonKey, "x1") || !Has(x.jsonKey, "x2")))
-                    ?? cands.FirstOrDefault(x => Has(x.jsonKey, "munition") || Has(x.mountName, "munition"));
-                if (mc == null) { Log.LogWarning($"[Mole] no existe el montaje {ck} ni otro contenedor de municiones."); return; }
-                Log.LogInfo($"[Mole] {ck} no existe; uso {mc.jsonKey} ({mc.mountName}).");
+                var all = AllDefs(enc).Where(d => d != null && !(d is MissileDefinition) && !(d is AircraftDefinition) && d.unitPrefab != null).ToList();
+                cdef = all.FirstOrDefault(d => d.jsonKey == cu)
+                    ?? all.FirstOrDefault(d => Has(d.jsonKey, "munition") && Has(d.jsonKey, "container"))
+                    ?? all.FirstOrDefault(d => Has(d.unitName, "munitions container"));
+                if (cdef == null) { Log.LogWarning($"[Mole] no existe la unidad de carga {cu} ni otro contenedor de municiones."); return; }
+                Log.LogInfo($"[Mole] contenedor base: {cdef.jsonKey} ({cdef.GetType().Name}, {cdef.unitPrefab.GetComponent<Unit>()?.GetType().Name}), {cdef.mass:0} kg, {cdef.width:0.#}x{cdef.length:0.#}x{cdef.height:0.#} m.");
             }
-            var refs = new HashSet<UnityEngine.Object>(); var seen = new HashSet<object>();
-            CollectRefs(mc, refs, seen, 0);
-            if (mc.info != null) CollectRefs(mc.info, refs, seen, 0);
-            foreach (var go in new[] { mc.prefab, mc.info?.weaponPrefab }.Where(g => g != null))
-                foreach (var c in go.GetComponentsInChildren<Component>(true)) if (c != null) CollectRefs(c, refs, seen, 0);
-            var defs = AllDefs(enc).Where(d => !(d is MissileDefinition) && d.unitPrefab != null && (refs.Contains(d) || refs.Contains(d.unitPrefab))).Distinct().ToList();
-            Log.LogInfo($"[Mole] {ck}: componentes [{string.Join(", ", new[] { mc.prefab, mc.info?.weaponPrefab }.Where(g => g != null).SelectMany(g => g.GetComponentsInChildren<Component>(true)).Where(c => c != null && !(c is Transform) && !(c is Renderer) && !(c is MeshFilter)).Select(c => c.GetType().Name).Distinct())}]; unidades referenciadas: {string.Join(", ", defs.Select(d => $"{d.jsonKey} ({d.GetType().Name})"))}");
-            var cdef = defs.FirstOrDefault();
-            if (cdef == null) { Log.LogWarning("[Mole] el montaje no referencia ninguna unidad: no puedo clonar el contenedor."); return; }
+            else cdef = MoleDefFromMount(enc, mc, ck);
+            if (cdef == null) return;
 
             var agm = FindMount(enc, "AGM-68"); var kp = FindMount(enc, "Kingpin");
             if (B("Mole", "Enabled468", true, "AVMH-468 Mole: 4 AGM-68.").Value && agm != null)
@@ -867,13 +868,49 @@ namespace NuclearArsenal
                     B("Mole", "Range1524Meters", 6000f, "Engagement range (Kingpin capability).").Value, true, 45f,
                     B("Mole", "Speed1524Ms", 650f, "Kingpin speed after ignition.").Value, 250f,
                     "Air-droppable missile station. Holds {0} laser-guided AGR-24 Kingpin that cold-launch vertically at enemy vehicles within {1:0.#} km, guiding up to {2} at once. Requires permanent line of sight: a missile loses guidance if sight is lost. Can be destroyed like any container.");
+            if (cdef is VehicleDefinition && mc == null) PatchMoleSupply();
+        }
+
+        // Nuclear Option 0.34: el contenedor era un montaje de bodega que referencia su unidad.
+        UnitDefinition MoleDefFromMount(Encyclopedia enc, WeaponMount mc, string ck)
+        {
+            var refs = new HashSet<UnityEngine.Object>(); var seen = new HashSet<object>();
+            CollectRefs(mc, refs, seen, 0);
+            if (mc.info != null) CollectRefs(mc.info, refs, seen, 0);
+            foreach (var go in new[] { mc.prefab, mc.info?.weaponPrefab }.Where(g => g != null))
+                foreach (var c in go.GetComponentsInChildren<Component>(true)) if (c != null) CollectRefs(c, refs, seen, 0);
+            var defs = AllDefs(enc).Where(d => !(d is MissileDefinition) && d.unitPrefab != null && (refs.Contains(d) || refs.Contains(d.unitPrefab))).Distinct().ToList();
+            Log.LogInfo($"[Mole] {ck}: componentes [{string.Join(", ", new[] { mc.prefab, mc.info?.weaponPrefab }.Where(g => g != null).SelectMany(g => g.GetComponentsInChildren<Component>(true)).Where(c => c != null && !(c is Transform) && !(c is Renderer) && !(c is MeshFilter)).Select(c => c.GetType().Name).Distinct())}]; unidades referenciadas: {string.Join(", ", defs.Select(d => $"{d.jsonKey} ({d.GetType().Name})"))}");
+            var cdef = defs.FirstOrDefault();
+            if (cdef == null) Log.LogWarning("[Mole] el montaje no referencia ninguna unidad: no puedo clonar el contenedor.");
+            return cdef;
+        }
+
+        // Si el contenedor fuera un vehículo, la bodega pediría existencias al cuartel general: los Mole no las necesitan.
+        internal static readonly HashSet<UnitDefinition> moleDefs = new HashSet<UnitDefinition>();
+        static bool molePatched;
+        void PatchMoleSupply()
+        {
+            if (molePatched) return; molePatched = true;
+            var h = new Harmony("bluedragon.nuclearoption.pack.mole");
+            void P(Type t, string name, string pre, string post)
+            {
+                var m = AccessTools.Method(t, name);
+                if (m == null) { Log.LogWarning($"[Mole] no existe {t.Name}.{name}."); return; }
+                h.Patch(m, pre != null ? new HarmonyMethod(typeof(MolePatches), pre) : null, post != null ? new HarmonyMethod(typeof(MolePatches), post) : null);
+            }
+            P(typeof(FactionHQ), "CanWithdrawVehicles", null, nameof(MolePatches.CanWithdrawPost));
+            P(typeof(FactionHQ), "CanReserveVehicles", nameof(MolePatches.CanReservePre), null);
+            P(typeof(FactionHQ), "WithdrawReservedVehicles", nameof(MolePatches.WithdrawPre), null);
+            P(typeof(CargoManagerUI), "NeedAirbaseSupplyCheck", null, nameof(MolePatches.NeedSupplyPost));
+            Log.LogInfo("[Mole] el contenedor es un vehículo: los Mole no consumen existencias del cuartel general.");
         }
 
         void MakeMole(Encyclopedia enc, WeaponMount mc, UnitDefinition cdef, string key, string shortName, string longName, GameObject missile, int count, int salvo, float range, bool los, float turn, float vmax, float accel, string desc)
         {
             var def = Instantiate(cdef); def.name = key; def.jsonKey = key; def.unitName = longName;
             def.unitPrefab = Instantiate(cdef.unitPrefab, holder.transform); def.unitPrefab.name = key;
-            var info = mc.info != null ? Instantiate(mc.info) : null;
+            var info = mc != null && mc.info != null ? Instantiate(mc.info) : null;
             if (info != null) { info.name = "WI_" + key; info.weaponName = longName; info.shortName = shortName; info.description = string.Format(desc, count, range / 1000f, salvo); }
             var map = new Dictionary<UnityEngine.Object, UnityEngine.Object> { { cdef, def }, { cdef.unitPrefab, def.unitPrefab } };
             if (info != null) map[mc.info] = info;
@@ -882,18 +919,27 @@ namespace NuclearArsenal
                 info.weaponPrefab = Instantiate(mc.info.weaponPrefab, holder.transform); info.weaponPrefab.name = key + "_cargo";
                 map[mc.info.weaponPrefab] = info.weaponPrefab;
             }
-            var mount = Instantiate(mc); mount.name = key + "_mount"; mount.jsonKey = key + "_mount"; mount.mountName = longName; mount.info = info;
-            if (mc.prefab != null) { mount.prefab = Instantiate(mc.prefab, holder.transform); mount.prefab.name = key + "_mountprefab"; }
+            WeaponMount mount = null;
+            if (mc != null)
+            {
+                mount = Instantiate(mc); mount.name = key + "_mount"; mount.jsonKey = key + "_mount"; mount.mountName = longName; mount.info = info;
+                if (mc.prefab != null) { mount.prefab = Instantiate(mc.prefab, holder.transform); mount.prefab.name = key + "_mountprefab"; }
+            }
+            else
+            {
+                try { var fd = AccessTools.Field(typeof(UnitDefinition), "description"); if (fd != null && fd.FieldType == typeof(string)) fd.SetValue(def, string.Format(desc, count, range / 1000f, salvo)); } catch { }
+            }
             var seen = new HashSet<object>();
-            foreach (var go in new[] { def.unitPrefab, info?.weaponPrefab, mount.prefab }.Where(g => g != null)) Remap(go, map);
-            Walk(mount, map, seen, 0); if (info != null) Walk(info, map, seen, 0); Walk(def, map, seen, 0);
+            foreach (var go in new[] { def.unitPrefab, info?.weaponPrefab, mount?.prefab }.Where(g => g != null)) Remap(go, map);
+            if (mount != null) Walk(mount, map, seen, 0); if (info != null) Walk(info, map, seen, 0); Walk(def, map, seen, 0);
             def.unitPrefab.GetComponent<Unit>().definition = def;
             var pod = def.unitPrefab.AddComponent<MolePod>();
             pod.missilePrefab = missile; pod.count = count; pod.salvo = salvo; pod.range = range; pod.needLos = los; pod.turnDeg = turn; pod.vmax = vmax; pod.accel = accel;
             pod.apex = B("Mole", "EjectHeightMeters", 15f, "Height the cold launch throws the missile above the container before ignition.").Value;
-            added.Add(def); added.Add(mount);
-            pendingDefs.Add(def);
-            Log.LogInfo($"[Mole] {longName} ({def.GetType().Name}) con {count} '{missile.name}', ofrecido en {OfferNextTo(enc, mc, mount)} bodegas.");
+            added.Add(def); if (mount != null) added.Add(mount);
+            pendingDefs.Add(def); moleDefs.Add(def);
+            if (mount != null) Log.LogInfo($"[Mole] {longName} ({def.GetType().Name}) con {count} '{missile.name}', ofrecido en {OfferNextTo(enc, mc, mount)} bodegas.");
+            else Log.LogInfo($"[Mole] {longName} ({def.GetType().Name}) con {count} '{missile.name}': disponible como carga en las bodegas donde quepa ({def.mass:0} kg).");
         }
 
         static readonly List<UnitDefinition> pendingDefs = new List<UnitDefinition>();
@@ -2945,7 +2991,7 @@ namespace NuclearArsenal
 
         void Awake() { u = GetComponent<Unit>(); }
         bool Server() => u != null && u.IsServer;
-        internal Vector3 Top => transform.position + transform.up * 2.5f;
+        internal Vector3 Top => transform.position + transform.up * ((u != null && u.definition != null && u.definition.height > 0.5f ? u.definition.height : 2.6f) + 1.5f);
 
         internal bool Los(Unit t)
         {
@@ -2994,7 +3040,20 @@ namespace NuclearArsenal
         public Unit target; public MolePod pod; public float turnDeg = 30f, vmax = 300f, accel = 60f, apex = 15f, range = 15000f;
         Missile m; int phase; bool lost; Vector3 vel; float y0, flown; GlobalPosition last; bool has;
         const float G = 9.81f;
-        void Awake() { m = GetComponent<Missile>(); if (m != null) Plugin.KillMotors(m); } // la propulsión la lleva este componente
+        internal static readonly HashSet<Missile> cold = new HashSet<Missile>();
+        public static void NotYetPost(Missile __instance, ref bool __result) { if (__result && cold.Contains(__instance)) __result = false; }
+        void Awake()
+        {
+            m = GetComponent<Missile>(); if (m == null) return;
+            Plugin.KillMotors(m); // la propulsión la lleva este componente
+            cold.Add(m);
+            foreach (var sk in GetComponentsInChildren<MissileSeeker>(true))   // sin autodestrucción por baja velocidad
+            {
+                var f = AccessTools.Field(sk.GetType(), "selfDestructAtSpeed");
+                if (f != null && f.FieldType == typeof(float)) f.SetValue(sk, 0f);
+            }
+        }
+        void OnDestroy() { if (m != null) cold.Remove(m); }
 
         Vector3 AimDir()
         {
@@ -3017,13 +3076,13 @@ namespace NuclearArsenal
                     if (vel.y <= 0.5f) { phase = 1; vel = Vector3.zero; }
                     return;
                 case 1: // en el ápice: se orienta hacia el blanco manteniendo la altura
-                    if (target == null || target.disabled) { lost = true; phase = 2; return; }
+                    if (target == null || target.disabled) { lost = true; phase = 2; cold.Remove(m); return; }
                     var want = Quaternion.LookRotation(AimDir());
                     rb.linearVelocity = Vector3.down * 0.5f; rb.angularVelocity = Vector3.zero;
                     rb.rotation = Quaternion.RotateTowards(rb.rotation, want, 270f * dt);
                     if (Quaternion.Angle(rb.rotation, want) < 3f)
                     {
-                        phase = 2; rb.linearVelocity = rb.rotation * Vector3.forward * 30f;
+                        phase = 2; rb.linearVelocity = rb.rotation * Vector3.forward * 30f; cold.Remove(m);
                         Plugin.Log.LogInfo($"[Mole] {m.name}: motor encendido a {p.y - y0:0} m sobre el contenedor.");
                     }
                     return;
@@ -4410,6 +4469,23 @@ namespace NuclearArsenal
             var c = new Color(1f, 0.25f, 0.05f) * (hot * hot * 2f) + (firing ? new Color(1f, 0.6f, 0.4f) * 1.5f : Color.black);
             lensMat.SetColor("_EmissionColor", c);
         }
+    }
+
+    static class MolePatches
+    {
+        static bool IsMole(object d) => d is UnitDefinition u && Plugin.moleDefs.Contains(u);
+        public static void CanWithdrawPost(VehicleDefinition def, ref bool __result) { if (IsMole(def)) __result = true; }
+        public static bool CanReservePre(VehicleDefinition def, ref bool __result, ref FactionHQ.RuntimeSupply newPending)
+        {
+            if (!IsMole(def)) return true;
+            newPending = default; __result = true; return false;
+        }
+        public static void WithdrawPre(object[] __args)
+        {
+            if (__args.Length > 0 && __args[0] is System.Collections.IDictionary d)
+                foreach (var k in d.Keys.Cast<object>().Where(IsMole).ToList()) d.Remove(k);
+        }
+        public static void NeedSupplyPost(UnitDefinition item, ref bool __result) { if (IsMole(item)) __result = false; }
     }
 
     // Contenedor del Sniper: condensador propio que se recarga del acumulador del avión, semitorreta que sigue el punto
