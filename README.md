@@ -1,6 +1,6 @@
 # BlueDragon's Pack
 
-A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.20.3), for Nuclear Option 0.35** (it does not run on 0.34). Expect balance changes and bugs.
+A weapons pack for **Nuclear Option** (BepInEx 5 plugin) by **BlueDragon**. **Preliminary release (v0.20.4), for Nuclear Option 0.35** (it does not run on 0.34). Expect balance changes and bugs.
 
 📘 **Manual (PDF):** [docs/BlueDragonsPack-Manual.pdf](docs/BlueDragonsPack-Manual.pdf)
 
